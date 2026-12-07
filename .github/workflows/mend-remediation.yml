@@ -1,0 +1,300 @@
+name: Mend auto-remediation
+
+# Reads vulnerability issues opened by the Mend bot ("CVE-XXXX (High) detected in
+# <lib>-<ver>.tgz"), upgrades the affected npm package (directly, or through an
+# "overrides" entry for transitive deps), validates with lint + tests, and opens
+# a PR that closes the issue(s). Mirrors the manual fixes in commits ea61c13 / 7da036f.
+
+on:
+  issues:
+    types: [opened, reopened, labeled]
+  schedule:
+    - cron: "17 3 * * 1" # weekly sweep of all open Mend issues (Mon 03:17 UTC)
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Only remediate this issue number (blank = all open Mend issues)"
+        required: false
+        type: string
+      run_audit_fix:
+        description: "Also run a non-breaking 'npm audit fix' (can touch unrelated packages)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: mend-remediation
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect Mend issues
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.collect.outputs.targets }}
+      count: ${{ steps.collect.outputs.count }}
+    steps:
+      - id: collect
+        uses: actions/github-script@v7
+        env:
+          ONLY_ISSUE: ${{ github.event.inputs.issue_number }}
+          MEND_AUTHORS: ${{ vars.MEND_ISSUE_AUTHORS }}
+        with:
+          script: |
+            // Only trust issues authored by the Mend / WhiteSource bot. Anyone can open an
+            // issue with a matching title; without this check they could steer what we install.
+            // Override with repo variable MEND_ISSUE_AUTHORS (comma-separated logins) if your
+            // Mend app posts under a different account on GitHub Enterprise.
+            const AUTHORS = (process.env.MEND_AUTHORS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+            const isMend = (u) => AUTHORS.length
+              ? AUTHORS.includes(u.login.toLowerCase())
+              : u.type === 'Bot' && /(mend|whitesource)/i.test(u.login);
+            // "CVE-2023-30533 (High) detected in xlsx-0.18.5.tgz"
+            // "axios-1.6.0.tgz: 2 vulnerabilities (highest severity is: 7.5)"
+            const TITLE = /(\((Critical|High|Medium|Low)\)\s+detected in\s+|\.tgz:\s*\d+\s+vulnerabilit)/i;
+            const SAFE_NAME = /^(@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/i;
+            const SAFE_VER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+
+            function parse(issue) {
+              if (issue.pull_request) return null;
+              if (!TITLE.test(issue.title)) return null;
+              if (!isMend(issue.user)) return null;
+
+              const body = (issue.body || '').replace(/<[^>]+>/g, ' ');
+              const titleLib = (issue.title.match(/(?:detected in\s+|^)\s*((?:@[\w.~-]+\/)?[\w.~-]+?)-\d[\w.+-]*\.tgz/i) || [])[1];
+
+              // "Fix Resolution (pkg): 1.2.3" / "Direct dependency fix Resolution (pkg): 1.2.3"
+              // "Fix Resolution: 1.2.3" / "Fix Resolution: pkg - 1.2.3"
+              const fixes = [];
+              for (const m of body.matchAll(/fix resolution\s*(?:\(([^)\s]+)\))?[^:\n]*:\**\s*(?:([@\w./~-]+?)\s+-\s+)?`?([0-9][\w.+-]*)/gi)) {
+                const pkg = m[1] || m[2] || titleLib;
+                if (pkg && SAFE_NAME.test(pkg) && SAFE_VER.test(m[3])) fixes.push({ pkg, fix: m[3] });
+              }
+              // Keep the highest fix version per package (grouped issues list one per CVE).
+              const best = {};
+              for (const f of fixes) {
+                const a = f.fix.split(/[-+]/)[0].split('.').map(Number);
+                const b = best[f.pkg] ? best[f.pkg].split(/[-+]/)[0].split('.').map(Number) : null;
+                if (!b || a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2])))) best[f.pkg] = f.fix;
+              }
+              const out = Object.entries(best).map(([pkg, fix]) => ({ pkg, fix }));
+              if (!out.length && titleLib && SAFE_NAME.test(titleLib)) out.push({ pkg: titleLib, fix: null });
+              if (!out.length) return null;
+              return { number: issue.number, cve: (issue.title.match(/^\s*(CVE-\d+-\d+|WS-\d+-\d+)/i) || [, 'grouped'])[1], title: issue.title, fixes: out };
+            }
+
+            let issues = [];
+            if (context.eventName === 'issues') {
+              issues = [context.payload.issue];
+            } else if (process.env.ONLY_ISSUE) {
+              const { data } = await github.rest.issues.get({
+                ...context.repo, issue_number: Number(process.env.ONLY_ISSUE),
+              });
+              issues = [data];
+            } else {
+              issues = await github.paginate(github.rest.issues.listForRepo, {
+                ...context.repo, state: 'open', per_page: 100,
+              });
+            }
+
+            const targets = issues.map(parse).filter(Boolean);
+            core.info(`Found ${targets.length} actionable Mend issue(s)`);
+            core.setOutput('targets', JSON.stringify(targets));
+            core.setOutput('count', String(targets.length));
+
+  remediate:
+    name: Remediate and open PR
+    needs: collect
+    if: needs.collect.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGETS: ${{ needs.collect.outputs.targets }}
+      GH_TOKEN: ${{ github.token }}
+      RUN_AUDIT_FIX: ${{ github.event.inputs.run_audit_fix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Optional npm audit fix
+        if: env.RUN_AUDIT_FIX == 'true'
+        run: npm audit fix --ignore-scripts --no-fund || true
+
+      - name: Upgrade vulnerable packages
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const { execFileSync } = require('child_process');
+
+          const targets = JSON.parse(process.env.TARGETS);
+          const npm = (args) =>
+            execFileSync('npm', [...args, '--ignore-scripts', '--no-audit', '--no-fund'],
+              { stdio: 'inherit' });
+
+          const parts = (v) => v.split(/[-+]/)[0].split('.').map(Number);
+          const lt = (a, b) => {
+            const x = parts(a), y = parts(b);
+            for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0);
+            return false;
+          };
+
+          function installedVersions(pkg) {
+            let out = '';
+            try {
+              out = execFileSync('npm', ['ls', pkg, '--all', '--json'],
+                { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+            } catch (e) { out = e.stdout || '{}'; } // npm ls exits non-zero on tree problems
+            const found = [];
+            (function walk(deps) {
+              for (const [name, node] of Object.entries(deps || {})) {
+                if (name === pkg && node.version) found.push(node.version);
+                walk(node.dependencies);
+              }
+            })(JSON.parse(out || '{}').dependencies);
+            return [...new Set(found)];
+          }
+
+          const readPkg = () => JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const results = [];
+
+          for (const t of targets) {
+            for (const { pkg, fix } of t.fixes) {
+              const r = { issue: t.number, cve: t.cve, pkg, fix, status: '', detail: '' };
+              results.push(r);
+
+              const before = installedVersions(pkg);
+              // Never ADD packages: only upgrade ones already in the tree.
+              if (!before.length) { r.status = 'skipped'; r.detail = 'not in dependency tree (already removed?)'; continue; }
+              if (!fix) { r.status = 'manual'; r.detail = 'no fix version in issue; handled only by npm audit fix'; continue; }
+              if (!before.some(v => lt(v, fix))) { r.status = 'already-fixed'; r.detail = `installed ${before.join(', ')}`; continue; }
+
+              const p = readPkg();
+              const direct = ['dependencies', 'devDependencies', 'optionalDependencies'].some(s => p[s] && p[s][pkg]);
+              try {
+                if (direct) {
+                  npm(['install', `${pkg}@^${fix}`]);
+                } else {
+                  p.overrides = p.overrides || {};
+                  if (typeof p.overrides[pkg] === 'object' && p.overrides[pkg]) p.overrides[pkg]['.'] = `^${fix}`;
+                  else p.overrides[pkg] = `^${fix}`;
+                  fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');
+                  npm(['install']);
+                }
+              } catch (e) { r.status = 'failed'; r.detail = 'npm install failed'; continue; }
+
+              const after = installedVersions(pkg);
+              if (after.some(v => lt(v, fix))) { r.status = 'failed'; r.detail = `still ${after.join(', ')}`; }
+              else { r.status = 'fixed'; r.detail = `${before.join(', ')} -> ${after.join(', ')} (${direct ? 'direct bump' : 'override'})`; }
+            }
+          }
+
+          fs.writeFileSync('remediation-results.json', JSON.stringify(results, null, 2));
+          console.table(results);
+          NODE
+
+      - name: Check for changes
+        id: diff
+        run: |
+          if git diff --quiet -- package.json package-lock.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Lint
+        if: steps.diff.outputs.changed == 'true'
+        run: npm run lint
+
+      - name: Test
+        if: steps.diff.outputs.changed == 'true'
+        # vscode-test launches an Electron VS Code, which needs a display on Linux.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgbm1 libasound2t64 libgtk-3-0 libnss3
+          xvfb-run -a npm test
+
+      - name: Build report
+        if: always()
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const r = fs.existsSync('remediation-results.json') ? JSON.parse(fs.readFileSync('remediation-results.json', 'utf8')) : [];
+          const icon = { fixed: '✅', 'already-fixed': '☑️', failed: '❌', manual: '⚠️', skipped: '➖' };
+          const rows = r.map(x => `| #${x.issue} | ${x.cve} | \`${x.pkg}\` | ${x.fix || '?'} | ${icon[x.status] || ''} ${x.status} | ${x.detail} |`);
+          const body = [
+            '## Mend auto-remediation',
+            '',
+            '| Issue | Finding | Package | Fix version | Result | Detail |',
+            '|---|---|---|---|---|---|',
+            ...rows,
+            '',
+            'Lint and the full test suite passed on this branch before the PR was opened.',
+            'Review `package.json` `overrides` changes: they force a version onto a transitive dependency.',
+          ].join('\n');
+          fs.writeFileSync('pr-body.md', body);
+          const closes = [...new Set(r.filter(x => ['fixed', 'already-fixed'].includes(x.status)).map(x => x.issue))];
+          // An issue is only auto-closed if every package listed for it is resolved.
+          const ok = closes.filter(n => r.filter(x => x.issue === n).every(x => ['fixed', 'already-fixed'].includes(x.status)));
+          fs.appendFileSync('pr-body.md', '\n\n' + ok.map(n => `Fixes #${n}`).join('\n') + '\n');
+          fs.writeFileSync('closes.txt', ok.join(' '));
+          NODE
+
+      - name: Open or update PR
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          export GH_HOST="${GITHUB_SERVER_URL#https://}"
+          if [ "${{ github.event_name }}" = "issues" ]; then
+            BRANCH="mend-remediation/issue-${{ github.event.issue.number }}"
+          else
+            BRANCH="mend-remediation/batch"
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add package.json package-lock.json
+          git commit -m "fix(security): remediate Mend findings" \
+                     -m "$(grep -E '^\| #' pr-body.md | head -50)"
+          git push --force origin "$BRANCH"
+
+          if gh pr view "$BRANCH" --json url -q .url >/dev/null 2>&1; then
+            gh pr edit "$BRANCH" --body-file pr-body.md
+            PR_URL="$(gh pr view "$BRANCH" --json url -q .url)"
+          else
+            PR_URL="$(gh pr create --base "${{ github.event.repository.default_branch }}" --head "$BRANCH" \
+                      --title "fix(security): remediate Mend findings" --body-file pr-body.md)"
+          fi
+          echo "PR_URL=$PR_URL" >> "$GITHUB_ENV"
+
+          for n in $(cat closes.txt); do
+            gh issue comment "$n" --body "Automated remediation PR: $PR_URL"
+          done
+
+      # Skipped on the weekly schedule so the same issues aren't re-commented every week.
+      - name: Comment on unresolved issues
+        if: always() && github.event_name != 'schedule' && (failure() || steps.diff.outputs.changed == 'false')
+        run: |
+          export GH_HOST="${GITHUB_SERVER_URL#https://}"
+          RUN="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ "${{ job.status }}" = "failure" ]; then
+            NUMS=$(echo "$TARGETS" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).map(t=>t.number).join(" "))')
+            MSG="Automated remediation failed (install, lint or tests). Manual follow-up needed."
+          else
+            NUMS=$(node -e 'const r=JSON.parse(require("fs").readFileSync("remediation-results.json","utf8"));console.log([...new Set(r.filter(x=>!["fixed","already-fixed"].includes(x.status)).map(x=>x.issue))].join(" "))' 2>/dev/null || true)
+            MSG="Automated remediation found no safe automatic fix (no fix version in the issue, or the package is no longer in the tree). Manual follow-up needed."
+          fi
+          for n in $NUMS; do
+            gh issue comment "$n" --body "$MSG Run: $RUN"
+          done
