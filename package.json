@@ -2,7 +2,7 @@
   "name": "vizflow-studio",
   "displayName": "VizFlow Studio",
   "description": "Analyze, transform, and visualize CSV data directly inside Visual Studio Code.",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "publisher": "adoenixes-vizflow",
   "icon": "images/icon.png",
   "engines": {

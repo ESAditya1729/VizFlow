@@ -10,6 +10,11 @@ docs/**
 AI_CONTEXT.md
 AGENTS.md
 
+# Internal project docs
+ARCHITECTURE.md
+RELEASE_2_PLAN.md
+Skills.md
+
 # Marketing website & CI (not part of the extension)
 website/**
 .github/**
