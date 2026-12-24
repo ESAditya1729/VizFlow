@@ -1,23 +1,39 @@
 # Development / tooling (not shipped)
 .vscode/**
 .vscode-test/**
+.github/**
+.claude/**
 test/**
 utils/**
 scripts/**
 docs/**
 
+# Standalone marketing website (not used by the extension)
+website/**
+
 # AI agent docs (dev-facing; kept in the git repo only)
 AI_CONTEXT.md
 AGENTS.md
+CLAUDE.md
+Skills.md
 
-# Contributor docs
+# Contributor / architecture / release-planning docs
 CONTRIBUTING.md
+ARCHITECTURE.md
+RELEASE_*_PLAN.md
 
 # Source control & lockfiles
 .git/**
 .gitignore
 .yarnrc
 package-lock.json
+
+# Local runtime state / environment / diagnostics
+scheduler-config.json
+.env
+.env.*
+*.log
+coverage/**
 
 # Packaging artifacts
 *.vsix

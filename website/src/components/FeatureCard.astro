@@ -1,0 +1,21 @@
+---
+import { url } from '../data/site';
+import type { Feature } from '../data/features';
+
+interface Props {
+  feature: Feature;
+}
+const { feature } = Astro.props;
+---
+
+<a class="card card-link" href={`${url('features/')}#${feature.id}`}>
+  <div class="glyph" aria-hidden="true">{feature.glyph}</div>
+  <h3>{feature.title}</h3>
+  <p>{feature.tagline}</p>
+  <span class="card-more">
+    Learn more
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M5 12h14M13 6l6 6-6 6"></path>
+    </svg>
+  </span>
+</a>

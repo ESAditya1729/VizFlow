@@ -1,0 +1,41 @@
+---
+import { SITE, NAV, url } from '../data/site';
+const year = new Date().getFullYear();
+---
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-top">
+      <div class="footer-brand">
+        <a class="brand" href={url()}>
+          <img src={url('icon.png')} alt="" width="32" height="32" />
+          <span>Viz<span class="flow">Flow</span> Studio</span>
+        </a>
+        <p>Compare, query, profile and automate CSV data — right inside VS Code.</p>
+      </div>
+
+      <div class="footer-col">
+        <h2>Product</h2>
+        <ul>
+          {NAV.map((item) => <li><a href={url(item.href)}>{item.label}</a></li>)}
+          <li><a href={SITE.marketplaceUrl} rel="noopener">Marketplace</a></li>
+          <li><a href={SITE.repoUrl} rel="noopener">GitHub</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h2>Community</h2>
+        <ul>
+          <li><a href={SITE.discussionsUrl} rel="noopener">Discussions</a></li>
+          <li><a href={SITE.issuesUrl} rel="noopener">Report an issue</a></li>
+          <li><a href={SITE.reviewsUrl} rel="noopener">Leave a review</a></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer-bottom">
+      <span>© {year} {SITE.name}</span>
+      <span>Runs locally — your data stays on your machine.</span>
+    </div>
+  </div>
+</footer>

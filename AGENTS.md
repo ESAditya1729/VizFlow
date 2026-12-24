@@ -4,6 +4,10 @@ Guidance for AI coding agents working in this repository.
 
 ## Workflow authoring (`.vizflow` files)
 
+Use `Skills.md` for the workflow-authoring procedure, verified examples, and
+runtime/tooling caveats. The separate `docs/rbql-console-skills.md` covers the
+interactive RBQL Console, not workflow construction.
+
 Before generating, editing, or validating any VizFlow workflow JSON, read:
 
 - `AI_CONTEXT.md` — the workflow-authoring spec (format, variables, control

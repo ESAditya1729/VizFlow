@@ -127,7 +127,8 @@ VizFlow runs **locally by default** — parsing, transforms, and queries are per
 - **Workflow Builder Guide**: [docs/workflow-builder-guide.md](./docs/workflow-builder-guide.md) — complete user guide with activity reference, real-world use cases, and troubleshooting
 - **Activity Catalog**: [docs/workflow-catalog.md](./docs/workflow-catalog.md) — auto-generated reference for every activity type and config field
 - **Architecture & Implementation**: [ARCHITECTURE.md](./ARCHITECTURE.md)
-- **AI-assisted workflow authoring**: `AI_CONTEXT.md`, `docs/workflow-catalog.md` and `docs/workflow-schema.json` live in the [GitHub repository](https://github.com/ESAditya1729/VizFlow) (dev-facing; not shipped in the VSIX)
+- **AI workflow-authoring skill**: [Skills.md](./Skills.md) — how to build `.vizflow` JSON, choose activities, trace data flow, and validate examples; use with `AI_CONTEXT.md`, `docs/workflow-catalog.md`, and `docs/workflow-schema.json` (dev-facing; not shipped in the VSIX)
+- **AI RBQL Console skill**: [docs/rbql-console-skills.md](./docs/rbql-console-skills.md) — query construction for the interactive console, kept separate from workflow authoring
 
 ---
 
