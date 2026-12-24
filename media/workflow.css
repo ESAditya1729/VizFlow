@@ -1667,39 +1667,64 @@ body {
 /* ── DAG Nodes ────────────────────────────── */
 .dag-node {
   cursor: move;
-  filter: drop-shadow(0 2px 4px rgba(0,0,0,0.3));
-  transition: filter 0.15s ease;
+  filter: drop-shadow(0 2px 5px rgba(0,0,0,0.28));
+  transition: filter 0.15s ease, opacity 0.2s ease;
 }
 
 .dag-node:hover {
-  filter: drop-shadow(0 4px 8px rgba(0,0,0,0.4));
-}
-
-.dag-node.selected {
-  filter: drop-shadow(0 0 0 2px var(--vscode-focusBorder, #007fd4));
+  filter: drop-shadow(0 5px 12px rgba(0,0,0,0.42));
 }
 
 .dag-node-body {
   fill: var(--vscode-editorWidget-background, #252526);
   stroke: var(--vscode-panel-border, #454545);
   stroke-width: 1;
-  rx: 6;
-  ry: 6;
-}
-
-.dag-node.selected .dag-node-body {
-  stroke: var(--vscode-focusBorder, #007fd4);
-  stroke-width: 2;
+  rx: 8;
+  ry: 8;
+  transition: stroke 0.2s ease;
 }
 
 .dag-node-header {
   fill: var(--vscode-titleBar-activeBackground, #3c3c3c);
-  rx: 6;
-  ry: 6;
 }
 
-.dag-node.selected .dag-node-header {
-  fill: var(--vscode-focusBorder, #007fd4);
+.dag-node-accent {
+  opacity: 0.9;
+}
+
+/* Selection ring */
+.dag-node.selected .dag-node-body {
+  stroke: var(--vscode-focusBorder, #007fd4);
+  stroke-width: 2;
+}
+.dag-node.selected {
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 55%, transparent));
+}
+
+/* Run-state rings */
+.dag-node.status-running .dag-node-body {
+  stroke: var(--info, #3a8fd4);
+  stroke-width: 2;
+  animation: dag-ring-pulse 1.4s ease-in-out infinite;
+}
+.dag-node.status-completed .dag-node-body { stroke: var(--success, #2da680); }
+.dag-node.status-failed .dag-node-body {
+  stroke: var(--error, #c75f8a);
+  stroke-width: 2;
+}
+.dag-node.status-skipped { opacity: 0.55; }
+.dag-node.status-skipped .dag-node-body { stroke-dasharray: 5 4; }
+.dag-node.selected .dag-node-body { stroke: var(--vscode-focusBorder, #007fd4); }
+
+/* Connection drag feedback */
+.dag-node.drop-target .dag-node-body {
+  stroke: var(--success, #2da680);
+  stroke-width: 2;
+}
+.dag-node.drop-invalid .dag-node-body {
+  stroke: var(--error, #c75f8a);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
 }
 
 .dag-node-title {
@@ -1709,15 +1734,42 @@ body {
   pointer-events: none;
 }
 
+.dag-node-summary {
+  font-size: 11px;
+  fill: var(--vscode-foreground, #cccccc);
+  opacity: 0.85;
+  pointer-events: none;
+}
+.dag-node-summary.dim {
+  fill: var(--vscode-descriptionForeground, #9a9a9a);
+  opacity: 0.7;
+}
+
 .dag-node-type {
   font-size: 10px;
   fill: var(--vscode-descriptionForeground, #9a9a9a);
   pointer-events: none;
 }
 
+.dag-node-statusline {
+  font-size: 10px;
+  fill: var(--vscode-descriptionForeground, #9a9a9a);
+  pointer-events: none;
+}
+.dag-node-statusline.running   { fill: var(--info, #3a8fd4); }
+.dag-node-statusline.completed { fill: var(--success, #2da680); }
+.dag-node-statusline.failed    { fill: var(--error, #c75f8a); }
+.dag-node-statusline.warn      { fill: var(--warning, #c97c2a); }
+.dag-node-statusline.skipped   { font-style: italic; }
+
 .dag-node-icon {
   font-size: 14px;
   pointer-events: none;
+}
+
+.dag-node-badge {
+  font-size: 11px;
+  fill: var(--vscode-descriptionForeground, #9a9a9a);
 }
 
 .dag-node-status {
@@ -1742,31 +1794,47 @@ body {
   fill: var(--error, #c75f8a);
 }
 
+.dag-node-status.skipped {
+  fill: var(--vscode-descriptionForeground, #9a9a9a);
+}
+
 /* ── DAG Ports ────────────────────────────── */
-.dag-port {
+.dag-port-hit {
+  fill: transparent;
+  stroke: none;
   cursor: crosshair;
-  transition: fill 0.15s ease, stroke 0.15s ease;
 }
 
-.dag-port:hover {
-  filter: brightness(1.4);
-}
-
-.dag-port-input {
+.dag-port {
+  pointer-events: none;
   fill: var(--vscode-editorWidget-background, #252526);
-  stroke: var(--vscode-panel-border, #454545);
+  stroke: var(--vscode-descriptionForeground, #9a9a9a);
   stroke-width: 1.5;
+  transition: fill 0.15s ease, stroke 0.15s ease, r 0.15s ease;
 }
 
-.dag-port-output {
-  fill: var(--vscode-editorWidget-background, #252526);
-  stroke: var(--vscode-panel-border, #454545);
-  stroke-width: 1.5;
+.dag-port-group:hover .dag-port {
+  stroke: var(--vscode-focusBorder, #007fd4);
+  r: 8;
 }
 
-.dag-port-input.connected,
-.dag-port-output.connected {
+.dag-port.connected {
   fill: var(--vscode-focusBorder, #007fd4);
+  stroke: var(--vscode-focusBorder, #007fd4);
+}
+
+.dag-port.port-then.connected { fill: var(--success, #2da680); stroke: var(--success, #2da680); }
+.dag-port.port-else.connected { fill: var(--error, #c75f8a); stroke: var(--error, #c75f8a); }
+
+.dag-port.drop-target {
+  fill: var(--success, #2da680);
+  stroke: var(--success, #2da680);
+  r: 9;
+}
+.dag-port.drop-invalid {
+  fill: var(--error, #c75f8a);
+  stroke: var(--error, #c75f8a);
+  r: 9;
 }
 
 .dag-port-label {
@@ -1778,21 +1846,78 @@ body {
 }
 
 /* ── DAG Edges ────────────────────────────── */
+.dag-edge-group { cursor: pointer; }
+
+.dag-edge-hit {
+  stroke: transparent;
+  stroke-width: 16;
+  fill: none;
+}
+
 .dag-edge {
   fill: none;
-  stroke: var(--vscode-foreground, #cccccc);
+  stroke: var(--vscode-descriptionForeground, #9a9a9a);
   stroke-width: 2;
-  cursor: pointer;
-  transition: stroke 0.15s ease;
+  stroke-linecap: round;
+  pointer-events: none;
+  transition: stroke 0.15s ease, stroke-width 0.15s ease;
 }
 
-.dag-edge:hover {
-  stroke: var(--vscode-focusBorder, #007fd4);
-}
-
-.dag-edge.selected {
+.dag-edge-group:hover .dag-edge {
   stroke: var(--vscode-focusBorder, #007fd4);
   stroke-width: 3;
+}
+
+.dag-edge-group.selected .dag-edge {
+  stroke: var(--vscode-focusBorder, #007fd4);
+  stroke-width: 3;
+}
+
+/* Run-state colouring: data that already flowed is green, a failed source is red */
+.dag-edge-group.run-done .dag-edge   { stroke: var(--success, #2da680); }
+.dag-edge-group.run-failed .dag-edge { stroke: var(--error, #c75f8a); }
+.dag-edge-group.run-skipped .dag-edge {
+  stroke-dasharray: 4 5;
+  opacity: 0.5;
+}
+.dag-edge-group.run-active .dag-edge {
+  stroke: var(--info, #3a8fd4);
+  stroke-dasharray: 8 6;
+  animation: dag-flow 0.7s linear infinite;
+}
+
+.dag-edge-label {
+  fill: var(--vscode-descriptionForeground, #9a9a9a);
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.dag-edge-delete {
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+.dag-edge-delete circle {
+  fill: var(--vscode-editorWidget-background, #252526);
+  stroke: var(--error, #c75f8a);
+  stroke-width: 1.5;
+}
+.dag-edge-delete text {
+  fill: var(--error, #c75f8a);
+  font-size: 13px;
+  font-weight: 700;
+  pointer-events: none;
+}
+.dag-edge-group:hover .dag-edge-delete,
+.dag-edge-group.selected .dag-edge-delete {
+  opacity: 1;
+}
+.dag-edge-delete:hover circle {
+  fill: var(--error, #c75f8a);
+}
+.dag-edge-delete:hover text {
+  fill: #fff;
 }
 
 .dag-temp-connection {
@@ -1800,8 +1925,28 @@ body {
   stroke: var(--vscode-focusBorder, #007fd4);
   stroke-width: 2.5;
   stroke-linecap: round;
+  stroke-dasharray: 6 4;
   pointer-events: none;
   will-change: d;
+}
+.dag-temp-connection.invalid {
+  stroke: var(--error, #c75f8a);
+}
+
+@keyframes dag-flow {
+  to { stroke-dashoffset: -14; }
+}
+
+@keyframes dag-ring-pulse {
+  0%, 100% { stroke-opacity: 1; }
+  50% { stroke-opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dag-edge-group.run-active .dag-edge,
+  .dag-node.status-running .dag-node-body {
+    animation: none;
+  }
 }
 
 /* ── DAG Minimap ──────────────────────────── */
