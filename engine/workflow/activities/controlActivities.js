@@ -451,8 +451,13 @@ controlActivities.push({
         const { executeSteps } = require('../workflowEngine');
         const dummyResults = {};
 
+        // Flow Expression mode picks ONE branch: the other branch's steps must not
+        // run at all (e.g. a Fail Workflow in the ELSE branch of a guard).
+        const runThen = conditionType !== 'expression' || expressionResult;
+        const runElse = conditionType !== 'expression' || !expressionResult;
+
         let thenDataset = new Dataset(thenRows, cols);
-        if (thenSteps.length > 0) {
+        if (runThen && thenSteps.length > 0) {
             const thenResult = await executeSteps(thenSteps, context, thenDataset, dummyResults, engineOptions);
             if (!thenResult.success) {
                 throw new Error(`If-Else THEN branch failed: ${thenResult.error}`);
@@ -461,7 +466,7 @@ controlActivities.push({
         }
 
         let elseDataset = new Dataset(elseRows, cols);
-        if (elseSteps.length > 0) {
+        if (runElse && elseSteps.length > 0) {
             const elseResult = await executeSteps(elseSteps, context, elseDataset, dummyResults, engineOptions);
             if (!elseResult.success) {
                 throw new Error(`If-Else ELSE branch failed: ${elseResult.error}`);

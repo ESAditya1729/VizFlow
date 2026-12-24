@@ -1761,6 +1761,58 @@ suite('Workflow Engine Test Suite', () => {
         assert.strictEqual(skipped.results.tag.dataset.getRowCount(), 5);
     });
 
+    test('examples/sales-report workflow validates and produces the documented reports', async () => {
+        const repoRoot = path.join(__dirname, '..');
+        const def = JSON.parse(await fs.promises.readFile(path.join(repoRoot, 'examples', 'sales-report', 'sales-report.vizflow'), 'utf8'));
+        assert.strictEqual(validateWorkflow(def).valid, true);
+
+        const outDir = path.join(testDir, 'sales-report-out');
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+        const execution = await executeWorkflow(def, {
+            resolvePath: (p) => (p.includes('/output/') ? path.join(outDir, 'nested', path.basename(p)) : path.join(repoRoot, p)),
+            initialVariables: { date: '2025-04-01' }
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        assert.strictEqual(execution.variables.orderCount, 22); // 25 rows - 2 cancelled - 1 duplicate
+
+        const region = (await fs.promises.readFile(path.join(outDir, 'nested', 'revenue_by_region_2025-04-01.csv'), 'utf8')).trim().split(/\r?\n/);
+        assert.strictEqual(region[0], 'region,sum_revenue,_groupCount');
+        assert.match(region[1], /^West,7547\.42,7$/);
+        assert.ok(region.some(l => l.startsWith('Unassigned,')), 'customer without a region is filled');
+        const top = (await fs.promises.readFile(path.join(outDir, 'nested', 'top5_customers_2025-04-01.csv'), 'utf8')).trim().split(/\r?\n/);
+        assert.strictEqual(top.length, 6);
+        assert.match(top[1], /^Proseware Ltd,3904\.92,/);
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+    });
+
+
+    test('ifElse flow expression only runs the branch that was taken (guard with failWorkflow)', async () => {
+        const run = (threshold) => executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'guard',
+                    type: 'ifElse',
+                    config: {
+                        conditionType: 'expression',
+                        expression: `rowCount > ${threshold}`,
+                        thenSteps: [],
+                        elseSteps: [{ id: 'stop', type: 'failWorkflow', config: { message: 'too few rows' } }]
+                    }
+                },
+                { id: 'after', type: 'limitRows', config: { count: 2 } }
+            ],
+            edges: [edge('e1', 'read', 'guard'), edge('e2', 'guard', 'after')]
+        });
+        const ok = await run(0);
+        assert.strictEqual(ok.success, true, ok.error);
+        assert.strictEqual(ok.results.after.dataset.getRowCount(), 2);
+        const blocked = await run(100);
+        assert.strictEqual(blocked.success, false);
+        assert.match(blocked.error, /too few rows/);
+    });
+
+
     // ─── New everyday activities ─────────────────────────────────────────────
 
     test('column and row tools: rename, drop, add, fill, limit', async () => {

@@ -1,0 +1,160 @@
+{
+  "name": "Sales Report Pipeline",
+  "version": "1.0.0",
+  "description": "Cleans raw order exports, joins them with customer data, checks the result is not empty, then writes a revenue-by-region report and a Top 5 customers report.",
+  "activities": [
+    {
+      "id": "orders",
+      "type": "readCsv",
+      "displayName": "Raw Orders",
+      "notes": "Raw export: contains cancelled orders and a duplicated order row.",
+      "config": { "filePath": "examples/sales-report/data/orders.csv" }
+    },
+    {
+      "id": "active",
+      "type": "filter",
+      "displayName": "Drop Cancelled",
+      "config": { "column": "status", "operator": "!=", "value": "Cancelled" }
+    },
+    {
+      "id": "unique",
+      "type": "removeDuplicates",
+      "displayName": "Remove Duplicate Orders",
+      "config": { "column": "order_id", "keep": "first" }
+    },
+    {
+      "id": "revenue",
+      "type": "addColumn",
+      "displayName": "Calculate Revenue",
+      "config": {
+        "columnName": "revenue",
+        "valueType": "expression",
+        "expression": "Math.round(Number(row.qty) * Number(row.unit_price) * 100) / 100"
+      }
+    },
+    {
+      "id": "customers",
+      "type": "readCsv",
+      "displayName": "Customers",
+      "notes": "Lookup table. One customer has no region.",
+      "config": { "filePath": "examples/sales-report/data/customers.csv" }
+    },
+    {
+      "id": "join",
+      "type": "joinDatasets",
+      "displayName": "Attach Customer Details",
+      "notes": "Left input = orders, right input = customers.",
+      "config": { "leftKey": "customer_id", "rightKey": "customer_id", "joinType": "left", "columnPrefix": "cust_" }
+    },
+    {
+      "id": "fill_region",
+      "type": "fillNulls",
+      "displayName": "Fill Missing Regions",
+      "config": { "columns": "region", "fillValue": "Unassigned" }
+    },
+    {
+      "id": "count",
+      "type": "setVariable",
+      "displayName": "Count Orders",
+      "config": { "variableName": "orderCount", "sourceType": "rowCount" }
+    },
+    {
+      "id": "gate",
+      "type": "ifElse",
+      "displayName": "Any Valid Orders?",
+      "notes": "Stops the run with a clear message if cleaning removed every order. The Merge output continues to the reports.",
+      "config": {
+        "conditionType": "expression",
+        "expression": "{{orderCount}} > 0",
+        "thenSteps": [],
+        "elseSteps": [
+          {
+            "id": "fail_empty",
+            "type": "failWorkflow",
+            "displayName": "Stop: No Orders",
+            "config": { "message": "No valid orders left after cleaning - check the input file." }
+          }
+        ]
+      }
+    },
+    {
+      "id": "by_region",
+      "type": "groupBy",
+      "displayName": "Revenue by Region",
+      "config": { "groupColumn": "region", "aggregateColumn": "revenue", "operation": "sum", "sortBy": "aggDesc" }
+    },
+    {
+      "id": "round_region",
+      "type": "transform",
+      "displayName": "Round to Cents",
+      "config": { "column": "sum_revenue", "opKey": "roundTo", "params": "2" }
+    },
+    {
+      "id": "region_csv",
+      "type": "writeCsv",
+      "displayName": "Save Region Report",
+      "config": { "filePath": "examples/sales-report/output/revenue_by_region_{{date}}.csv", "overwrite": true }
+    },
+    {
+      "id": "by_customer",
+      "type": "groupBy",
+      "displayName": "Revenue by Customer",
+      "config": { "groupColumn": "name", "aggregateColumn": "revenue", "operation": "sum", "sortBy": "aggDesc" }
+    },
+    {
+      "id": "round_cust",
+      "type": "transform",
+      "displayName": "Round to Cents",
+      "config": { "column": "sum_revenue", "opKey": "roundTo", "params": "2" }
+    },
+    {
+      "id": "top5",
+      "type": "limitRows",
+      "displayName": "Top 5 Customers",
+      "config": { "count": 5, "from": "top" }
+    },
+    {
+      "id": "top5_csv",
+      "type": "writeCsv",
+      "displayName": "Save Top 5 Report",
+      "config": { "filePath": "examples/sales-report/output/top5_customers_{{date}}.csv", "overwrite": true }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": { "nodeId": "orders", "port": "output" }, "target": { "nodeId": "active", "port": "input" } },
+    { "id": "e2", "source": { "nodeId": "active", "port": "output" }, "target": { "nodeId": "unique", "port": "input" } },
+    { "id": "e3", "source": { "nodeId": "unique", "port": "output" }, "target": { "nodeId": "revenue", "port": "input" } },
+    { "id": "e4", "source": { "nodeId": "revenue", "port": "output" }, "target": { "nodeId": "join", "port": "input" } },
+    { "id": "e5", "source": { "nodeId": "customers", "port": "output" }, "target": { "nodeId": "join", "port": "input2" } },
+    { "id": "e6", "source": { "nodeId": "join", "port": "output" }, "target": { "nodeId": "fill_region", "port": "input" } },
+    { "id": "e7", "source": { "nodeId": "fill_region", "port": "output" }, "target": { "nodeId": "count", "port": "input" } },
+    { "id": "e8", "source": { "nodeId": "count", "port": "output" }, "target": { "nodeId": "gate", "port": "input" } },
+    { "id": "e9", "source": { "nodeId": "gate", "port": "else" }, "target": { "nodeId": "fail_empty", "port": "input" } },
+    { "id": "e10", "source": { "nodeId": "gate", "port": "output" }, "target": { "nodeId": "by_region", "port": "input" } },
+    { "id": "e11", "source": { "nodeId": "by_region", "port": "output" }, "target": { "nodeId": "round_region", "port": "input" } },
+    { "id": "e11b", "source": { "nodeId": "round_region", "port": "output" }, "target": { "nodeId": "region_csv", "port": "input" } },
+    { "id": "e12", "source": { "nodeId": "gate", "port": "output" }, "target": { "nodeId": "by_customer", "port": "input" } },
+    { "id": "e13", "source": { "nodeId": "by_customer", "port": "output" }, "target": { "nodeId": "round_cust", "port": "input" } },
+    { "id": "e13b", "source": { "nodeId": "round_cust", "port": "output" }, "target": { "nodeId": "top5", "port": "input" } },
+    { "id": "e14", "source": { "nodeId": "top5", "port": "output" }, "target": { "nodeId": "top5_csv", "port": "input" } }
+  ],
+  "layout": {
+    "orders": { "x": 0, "y": 0 },
+    "active": { "x": 270, "y": 0 },
+    "unique": { "x": 540, "y": 0 },
+    "revenue": { "x": 810, "y": 0 },
+    "customers": { "x": 810, "y": 140 },
+    "join": { "x": 1080, "y": 60 },
+    "fill_region": { "x": 1350, "y": 60 },
+    "count": { "x": 1620, "y": 60 },
+    "gate": { "x": 1890, "y": 60 },
+    "fail_empty": { "x": 2160, "y": -90 },
+    "by_region": { "x": 2160, "y": 60 },
+    "round_region": { "x": 2430, "y": 60 },
+    "region_csv": { "x": 2700, "y": 60 },
+    "by_customer": { "x": 2160, "y": 200 },
+    "round_cust": { "x": 2430, "y": 200 },
+    "top5": { "x": 2700, "y": 200 },
+    "top5_csv": { "x": 2970, "y": 200 }
+  }
+}

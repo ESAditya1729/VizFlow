@@ -1,0 +1,11 @@
+customer_id,name,region,tier
+C001,Northwind Traders,West,Gold
+C002,Contoso Retail,East,Silver
+C003,Fabrikam Inc,South,Gold
+C004,Adventure Works,West,Bronze
+C005,Tailspin Toys,North,Silver
+C006,Wingtip Stores,East,Bronze
+C007,Litware Group,,Silver
+C008,Proseware Ltd,South,Gold
+C009,Lucerne Publishing,North,Bronze
+C010,Margie's Travel,West,Silver
