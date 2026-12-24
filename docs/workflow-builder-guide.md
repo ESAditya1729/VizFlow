@@ -49,17 +49,25 @@ A `.vizflow` file is JSON with this shape:
   "name": "My Pipeline",
   "version": "1.0.0",
   "parameters": [],
+  "layout": {
+    "step_1": { "x": 0, "y": 0 },
+    "step_2": { "x": 220, "y": 0 }
+  },
   "activities": [
     { "id": "step_1", "type": "readCsv", "config": { ... } },
     { "id": "step_2", "type": "filter", "config": { ... } },
     { "id": "step_3", "type": "writeCsv", "config": { ... } }
+  ],
+  "edges": [
+    { "id": "edge_1", "source": { "nodeId": "step_1", "port": "output" }, "target": { "nodeId": "step_2", "port": "input" } },
+    { "id": "edge_2", "source": { "nodeId": "step_2", "port": "output" }, "target": { "nodeId": "step_3", "port": "input" } }
   ]
 }
 ```
 
 ### Data Flow
 
-Activities execute sequentially. Each activity receives the **output dataset** from the previous step as its input. This is the pipeline pattern:
+Activities execute in graph order. Each activity receives the dataset from the activity connected to its input. When `edges` is non-empty, it is the source of truth for execution order and data flow; it is not enough to place nodes next to each other in `activities`. When `edges` is omitted or empty, the engine falls back to array order.
 
 ```
 readCsv → Dataset { rows, columns }
@@ -71,19 +79,19 @@ writeCsv → writes to disk, passes Dataset through
 
 **Activities always return a Dataset**, even output activities. This means you can chain multiple writes or analytics steps after a single data source.
 
+Most nodes allow one incoming `input` edge. `unionDatasets` accepts up to 16 inputs. `joinDatasets` accepts a left input on `input` and a right input on `input2`; it can also use `rightFilePath` without `input2`. The visual editor stores node positions in `layout`, and activities may use `onError: "continue"` to pass their input through after a failure.
+
 ### Activity Categories
 
 | Category | Purpose | Activities |
 |----------|---------|------------|
-| **Input** | Bring data into the pipeline | `readCsv`, `readExcel`, `readMongo`, `readSql`, `sampleData`, `listFiles` |
-| **Transformation** | Reshape, clean, reorder data | `filter`, `transform`, `selectColumns`, `sort`, `removeDuplicates`, `joinDatasets` |
-| **Query** | SQL-like queries on data | `query` (RBQL), `previewQuery`, `columnStats` |
+| **Input** | Bring data into the pipeline | `readCsv`, `readExcel`, `readXml`, `readText`, `readJson`, `readMongo`, `readSql`, `sampleData`, `listFiles` |
+| **Transformation** | Reshape, clean, reorder data | `filter`, `transform`, `selectColumns`, `sort`, `removeDuplicates`, `joinDatasets`, `unionDatasets`, XML and column tools |
+| **Query** | SQL-like and database queries | `query` (RBQL), `previewQuery`, `columnStats`, `mongoQuery`, `sqlQuery` |
 | **Analytics** | Aggregate and profile data | `aggregate`, `groupBy`, `dataProfile` |
 | **Integration** | Connect to external services | `httpRequest` |
-| **Output** | Write data to files | `writeCsv`, `writeJson`, `writeExcel`, `writeText`, `appendText`, `exportMultiple` |
-| **Control** | Branching, loops, variables | `ifElse`, `forEach`, `setVariable`, `wait`, `multiTransform`, `callWorkflow` |
-| **Database** | Direct database queries | `readMongo`, `readSql`, `mongoQuery`, `sqlQuery` |
-| **PowerShell** | Run scripts, iterate files | `execPowerShell`, `forEachFile` |
+| **Output** | Write data to files | `writeCsv`, `writeJson`, `writeExcel`, `writeXml`, `writeText`, `appendText`, `exportMultiple` |
+| **Control** | Branching, loops, variables, file/system tasks | `ifElse`, `forEach`, `forEachFile`, `setVariable`, `wait`, `multiTransform`, `callWorkflow`, `fileOperation`, `execPowerShell`, `failWorkflow` |
 
 ---
 
@@ -128,8 +136,16 @@ Creates a synthetic dataset for testing.
 #### `listFiles` — List Files in Folder
 Returns a dataset of files matching a pattern.
 - **folderPath** (required): Directory to scan.
-- **pattern**: Glob pattern (e.g., `*.csv`).
+- **filter**: Glob pattern (e.g., `*.csv`).
 - **recursive**: Scan subdirectories (default: `false`).
+
+#### `readXml` — Read XML
+Reads repeating XML records into a Dataset.
+- **filePath** (required): XML source path.
+- **mode**: `auto` (default) derives direct columns from the record element, or `visual` uses the Visual Mapper.
+- **recordPath**: Repeating element path in auto mode, for example `Orders/Order`.
+- **mapping**: Visual mapping used in visual mode.
+- **encoding**: `utf8` (default), `ascii`, or `latin1`.
 
 ---
 
@@ -163,8 +179,8 @@ Deduplicate based on specified columns.
 - **columns** (required): Columns to check for uniqueness (comma-separated).
 
 #### `joinDatasets` — Join Datasets
-Join the current dataset with a second dataset loaded from a CSV or JSON file, matching rows on a key column — like a VLOOKUP or Power Query merge. No second pipeline branch needed: the right side is read directly from disk.
-- **rightFilePath** (required): Path to the CSV/JSON file to join against.
+Join the current dataset with a second dataset loaded from a CSV or JSON file or connected to the right-hand `input2` port, matching rows on a key column — like a VLOOKUP or Power Query merge.
+- **rightFilePath**: Path to the CSV/JSON file to join against. Leave empty when `input2` is connected.
 - **rightSourceType**: `csv` or `json` (default: `csv`).
 - **leftKey** (required): Column in the current dataset to match on.
 - **rightKey**: Column in the right dataset to match on (default: same as `leftKey`).
@@ -336,8 +352,9 @@ Execute activities for each file matching a pattern.
 #### `setVariable` — Set Variable
 Store a value in the workflow context for use in later steps.
 - **variableName** (required): Variable name.
-- **sourceType** (required): `static`, `column`, `expression`, `variable`, or `jsonPath`.
-- **value**: The value or expression to evaluate.
+- **sourceType** (required): `static`, `column`, `expression`, `variable`, `jsonPath`, `rowCount`, `columnCount`, or `columnNames`.
+- **value**: Static value (does not interpolate `{{...}}`).
+- **column**, **expression**, **sourceVariable**, **jsonPath**: Matching fields for the selected source.
 
 #### `wait` — Wait
 Pause the pipeline for a fixed duration or until a condition is met.
@@ -360,8 +377,12 @@ Run another `.vizflow` file as a sub-workflow.
 
 #### `execPowerShell` — Execute PowerShell Script
 Run a PowerShell script and capture its output as a Dataset.
-- **script** (required): PowerShell script text. Supports `{{variable}}` interpolation.
-- **parseOutput**: Parse stdout as CSV/JSON into a Dataset (default: `true`).
+- **sourceType** (required): `file` or `inline`.
+- **scriptPath**: `.ps1` path for file mode.
+- **command**: Inline PowerShell command for inline mode.
+- **parameters**: JSON object of named parameters.
+- **outputVariable**: Variable that receives parsed or text output.
+- **parseOutput**: `text` (default), `json`, or `csv`.
 
 #### `forEachFile` — (listed above under Control)
 Iterates over files in a folder and runs activities per file.
@@ -469,15 +490,21 @@ Route data through different paths based on conditions:
 }
 ```
 
+Use `"conditionType": "expression"` with `expression` to route the whole dataset based on variables or `rowCount`; only the taken branch runs. Connect the `ifElse.output` **Merge** port to a downstream activity if the flow should continue after the branches.
+
 ### Loop Over Rows (ForEach)
 
-Process each row individually:
+Groups rows by a column and runs nested steps for each distinct group:
 
 ```json
 {
   "id": "process_rows",
   "type": "forEach",
   "config": {
+    "groupBy": "region",
+    "sortGroups": "asc",
+    "maxGroups": 0,
+    "continueOnError": false,
     "steps": [
       {
         "id": "write_per_row",
@@ -503,7 +530,9 @@ Process every file in a folder:
   "type": "forEachFile",
   "config": {
     "folderPath": "input/",
-    "pattern": "*.csv",
+    "fileFilter": "*.csv",
+    "recursive": false,
+    "mergeResults": true,
     "steps": [
       {
         "id": "read_each",
@@ -811,7 +840,7 @@ These are production-ready patterns that replace cloud ETL tools (Azure Logic Ap
       "type": "listFiles",
       "config": {
         "folderPath": "inbox/",
-        "pattern": "*.csv",
+        "filter": "*.csv",
         "recursive": false
       }
     },
@@ -820,7 +849,7 @@ These are production-ready patterns that replace cloud ETL tools (Azure Logic Ap
       "type": "forEachFile",
       "config": {
         "folderPath": "inbox/",
-        "pattern": "*.csv",
+        "fileFilter": "*.csv",
         "steps": [
           {
             "id": "read_file",
@@ -1072,8 +1101,9 @@ These are production-ready patterns that replace cloud ETL tools (Azure Logic Ap
       "id": "get_processes",
       "type": "execPowerShell",
       "config": {
-        "script": "Get-Process | Select-Object Name, Id, CPU, WorkingSet64 | ConvertTo-Json",
-        "parseOutput": true
+        "sourceType": "inline",
+        "command": "Get-Process | Select-Object Name, Id, CPU, WorkingSet64 | ConvertTo-Json",
+        "parseOutput": "json"
       }
     },
     {
@@ -1346,7 +1376,7 @@ Use `httpRequest` to poll an API endpoint on a schedule, process the results, an
 - **Limit row counts**: Use `limit` in read activities and `maxResponseRows` in HTTP requests.
 - **Avoid unnecessary transforms**: Skip transforms that don't affect downstream steps.
 - **Use `selectColumns` early**: Reduce dataset width before heavy operations like `query` or `groupBy`.
-- **Batch file processing**: Use `forEachFile` with `listFiles` for parallel-aware iteration.
+- **Batch file processing**: Use `forEachFile` directly for directory iteration; `listFiles` is useful when you need to inspect or drive a separate pipeline from the file metadata.
 
 ### Security
 

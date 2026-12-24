@@ -1,4 +1,4 @@
-const assert = require('assert');
+﻿const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 const XLSX = require('xlsx');
@@ -33,8 +33,8 @@ suite('Workflow Engine Test Suite', () => {
 
         // Write a test Excel file:
         //   Row 1-3: title/metadata rows (to verify headerRow/startRow offsets)
-        //   Row 4:   header  →  id | name | Check Date | amount
-        //   Row 5-7: data    →  3 data rows with Excel date serials in col 3
+        //   Row 4:   header  â†’  id | name | Check Date | amount
+        //   Row 5-7: data    â†’  3 data rows with Excel date serials in col 3
         //   Row 8:   footer total row (to verify skipFooter)
         // Excel serial 46237 = 2026-08-03, 46240 = 2026-08-06
         const ws = XLSX.utils.aoa_to_sheet([
@@ -641,7 +641,7 @@ suite('Workflow Engine Test Suite', () => {
         assert.strictEqual(execution.success, true, `Execution failed: ${execution.error}`);
 
         const content = await fs.promises.readFile(reportPath, 'utf8');
-        // Max Check Date = 46240 = 2026-08-06 → max-2 = 20260804, max-1 = 20260805
+        // Max Check Date = 46240 = 2026-08-06 â†’ max-2 = 20260804, max-1 = 20260805
         assert.strictEqual(content, '20260804\t20260805');
     });
 
@@ -745,7 +745,7 @@ suite('Workflow Engine Test Suite', () => {
 
         const content = await fs.promises.readFile(reportPath, 'utf8');
         // Overall max across both files = 46241 = 2026-08-07
-        // → max-2 = 20260805, max-1 = 20260806
+        // â†’ max-2 = 20260805, max-1 = 20260806
         assert.strictEqual(content, '20260805\t20260806');
     });
 
@@ -763,7 +763,7 @@ suite('Workflow Engine Test Suite', () => {
             ]
         };
 
-        // Missing required parameter → error
+        // Missing required parameter â†’ error
         const missing = await executeWorkflow(JSON.parse(JSON.stringify(workflowDef)));
         assert.strictEqual(missing.success, false);
         assert.ok(missing.error.includes('Missing required parameter "inputPath"'), `Got: ${missing.error}`);
@@ -877,7 +877,7 @@ suite('Workflow Engine Test Suite', () => {
         assert.strictEqual(unknown.success, false);
         assert.ok(unknown.error.includes('unknown parameter "bogus"'), `Got: ${unknown.error}`);
 
-        // Missing required parameter (no default) → sub-workflow errors cleanly
+        // Missing required parameter (no default) â†’ sub-workflow errors cleanly
         const missing = await executeWorkflow({
             name: 'Missing Param Caller',
             version: '1.0.0',
@@ -1354,7 +1354,7 @@ suite('Workflow Engine Test Suite', () => {
         const job = engine.addJob({
             id: 'next_job',
             name: 'Next Run',
-            schedule: '* * * * * *', // every second — recomputation is visible
+            schedule: '* * * * * *', // every second â€” recomputation is visible
             retryCount: 0,
             workflowDef: {
                 name: 'W',
@@ -1646,7 +1646,7 @@ suite('Workflow Engine Test Suite', () => {
         await fs.promises.unlink(rightJsonPath);
     });
 
-    // ─── Connectors / graph engine ───────────────────────────────────────────
+    // â”€â”€â”€ Connectors / graph engine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     const edge = (id, from, to, tgtPort = 'input', srcPort = 'output') => ({
         id,
@@ -1753,11 +1753,11 @@ suite('Workflow Engine Test Suite', () => {
                 edge('e4', 'branch', 'tag')
             ]
         });
-        const taken = await run(3); // 5 rows > 3 → THEN branch → limited to 2
+        const taken = await run(3); // 5 rows > 3 â†’ THEN branch â†’ limited to 2
         assert.strictEqual(taken.success, true, taken.error);
         assert.strictEqual(taken.results.tag.dataset.getRowCount(), 2);
         assert.strictEqual(taken.results.tag.dataset.rows[0].flag, 'x');
-        const skipped = await run(10); // 5 rows > 10 is false → ELSE (empty) → all rows kept
+        const skipped = await run(10); // 5 rows > 10 is false â†’ ELSE (empty) â†’ all rows kept
         assert.strictEqual(skipped.results.tag.dataset.getRowCount(), 5);
     });
 
@@ -1784,6 +1784,31 @@ suite('Workflow Engine Test Suite', () => {
         assert.match(top[1], /^Proseware Ltd,3904\.92,/);
         await fs.promises.rm(outDir, { recursive: true, force: true });
     });
+
+    test('examples/employee-changes workflow emits an old and a new row per changed employee', async () => {
+        const repoRoot = path.join(__dirname, '..');
+        const def = JSON.parse(await fs.promises.readFile(path.join(repoRoot, 'examples', 'employee-changes', 'employee-changes.vizflow'), 'utf8'));
+        assert.strictEqual(validateWorkflow(def).valid, true);
+
+        const outDir = path.join(testDir, 'employee-changes-out');
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+        const execution = await executeWorkflow(def, {
+            resolvePath: (p) => (p.includes('/output/') ? path.join(outDir, path.basename(p)) : path.join(repoRoot, p)),
+            initialVariables: { date: '2025-04-01' }
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+
+        const lines = (await fs.promises.readFile(path.join(outDir, 'employee_changes_2025-04-01.csv'), 'utf8')).trim().split(/\r?\n/);
+        assert.strictEqual(lines[0], 'employee_id,Source,ChangedValues,name,department,status,salary');
+        assert.strictEqual(lines.length, 11); // header + 5 changed employees x 2 rows
+        assert.strictEqual(lines[1], '1002,File A (Old),status,Bob Smith,Marketing,A,62000');
+        assert.strictEqual(lines[2], '1002,File B (New),status,Bob Smith,Marketing,I,62000');
+        assert.strictEqual(lines[5], '1004,File A (Old),department-salary,David Brown,Engineering,A,93000');
+        assert.ok(!lines.some(l => l.startsWith('1001,') || l.startsWith('1011,') || l.startsWith('1012,')), 'unchanged / unmatched employees are excluded');
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+    });
+
+
 
 
     test('ifElse flow expression only runs the branch that was taken (guard with failWorkflow)', async () => {
@@ -1813,7 +1838,7 @@ suite('Workflow Engine Test Suite', () => {
     });
 
 
-    // ─── New everyday activities ─────────────────────────────────────────────
+    // â”€â”€â”€ New everyday activities â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     test('column and row tools: rename, drop, add, fill, limit', async () => {
         const execution = await executeWorkflow({

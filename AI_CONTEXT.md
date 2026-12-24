@@ -402,10 +402,9 @@ step and what the final output is:
 
 ## 15. XML activities (`readXml` / `writeXml` / `xmlTransform`)
 
-> **Status:** functional in the engine, but marked "Coming soon" and disabled
-> in the Workflow Builder's activity palette pending a fuller release in v3
-> (visual mapper UX needs more polish). Do not suggest adding these via the
-> palette; a hand-authored `.vizflow` JSON using them still runs correctly.
+> **Status:** `readXml`, `writeXml`, and `xmlTransform` are registered and
+> available in the Workflow Builder and Visual Mapper. Use the live catalog
+> for their exact config fields and mapping shape.
 
 Three activities bridge XML with the tabular `Dataset` model used everywhere
 else, backed by a small dependency-free engine in `engine/xml/` (custom

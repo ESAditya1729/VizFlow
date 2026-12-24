@@ -73,6 +73,9 @@ VizFlow brings **data exploration** and **lightweight analytics** directly into 
 - **Workflow parameters**: declare inputs (name, label, type, required, default) that flow into any step config as `{{paramName}}`
 - **Call Workflow**: run another `.vizflow` file as a sub-workflow, pass parameters, and receive its output dataset and variables back
 - **Compare CSV** (`compareCsv`): diff two CSV files inside a workflow; outputs a diff dataset and summary variables (`compare`, `compareAdded`, `compareRemoved`, `compareChanged`, `compareUnchanged`, `compareDiffRows`) for downstream steps
+- **Graph execution**: connect nodes with typed input/output ports, save canvas positions, merge branches, fan out data, and join or union multiple datasets
+- **Resilient steps**: continue after a step failure with per-node `onError: "continue"` or route branch outcomes through `ifElse` Merge
+- **Wide data preview**: inspect node results with horizontal/vertical scrolling, sticky headers, null markers, and full-value tooltips
 - Circular-call detection and a max call-depth guard keep nested workflows safe
 - Edit parameters and Call Workflow mappings with the built-in key/value editors (🧩)
 

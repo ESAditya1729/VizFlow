@@ -3610,27 +3610,28 @@
       tableHtml += '<tr>';
       for (const col of columns) {
         const val = row[col];
-        const display = val === null || val === undefined ? '<span class="null-value">null</span>' : esc(String(val));
-        tableHtml += '<td>' + display + '</td>';
+        const isNull = val === null || val === undefined;
+        const display = isNull ? '<span class="null-value">null</span>' : esc(String(val));
+        tableHtml += '<td' + (isNull ? '' : ' title="' + esc(String(val)) + '"') + '>' + display + '</td>';
       }
       tableHtml += '</tr>';
     }
     tableHtml += '</tbody></table>';
 
-    if (rowCount > rows.length) {
-      tableHtml += '<div class="data-preview-more">Showing ' + rows.length + ' of ' + rowCount + ' rows</div>';
-    }
+    const moreHtml = rowCount > rows.length
+      ? '<div class="data-preview-more">Showing ' + rows.length + ' of ' + rowCount + ' rows</div>'
+      : '';
 
     const act = activities.find(a => a.type === node.type);
     const title = node.displayName || (act ? act.displayName : node.type);
 
     overlay.innerHTML =
-      '<div class="params-modal" style="width:min(90vw,800px);max-height:80vh;display:flex;flex-direction:column;">' +
+      '<div class="params-modal data-preview-modal">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--vscode-panel-border);">' +
           '<div style="font-weight:600;">Data Preview: ' + esc(title) + '</div>' +
           '<button type="button" class="btn-icon" data-action="close" style="font-size:14px;" aria-label="Close">✕</button>' +
         '</div>' +
-        '<div class="data-preview-container" style="flex:1;overflow:auto;padding:0 16px;">' + tableHtml + '</div>' +
+        '<div class="data-preview-container">' + tableHtml + '</div>' + moreHtml +
         '<div class="params-modal-footer">' +
           '<button type="button" class="btn-primary" data-action="close">Close</button>' +
         '</div>' +
