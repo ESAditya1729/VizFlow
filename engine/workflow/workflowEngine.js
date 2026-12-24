@@ -244,6 +244,117 @@ function resolveParameters(workflowDef, context) {
 }
 
 /**
+ * Collect the ids of every activity nested inside ifElse / forEach / forEachFile
+ * blocks (recursively). The editor stores edges for branch nodes too, so edge
+ * validation must treat these ids as known.
+ * @param {Array} steps
+ * @param {Set<string>} [out]
+ * @returns {Set<string>}
+ */
+function collectNestedIds(steps, out = new Set()) {
+    for (const step of steps || []) {
+        if (!step || typeof step !== 'object') continue;
+        const cfg = step.config || {};
+        for (const list of [cfg.thenSteps, cfg.elseSteps, cfg.steps]) {
+            if (!Array.isArray(list)) continue;
+            for (const child of list) {
+                if (child && child.id) out.add(child.id);
+            }
+            collectNestedIds(list, out);
+        }
+    }
+    return out;
+}
+
+/**
+ * Validate the "edges" array: known endpoints, no self-loops, input-port
+ * capacity, and no cycles between top-level activities.
+ * @param {Object} workflowDef
+ * @returns {{ valid: boolean, error: string | null }}
+ */
+function validateEdges(workflowDef) {
+    const edges = workflowDef.edges;
+    if (edges === undefined || edges === null) return { valid: true, error: null };
+    if (!Array.isArray(edges)) {
+        return { valid: false, error: 'Workflow "edges" must be an array' };
+    }
+
+    const topLevel = new Map();
+    workflowDef.activities.forEach((a, i) => topLevel.set(a.id || `activity_${i + 1}`, a));
+    const nested = collectNestedIds(workflowDef.activities);
+
+    const adj = new Map([...topLevel.keys()].map((id) => [id, []]));
+    const inDegree = new Map([...topLevel.keys()].map((id) => [id, 0]));
+    const portCount = new Map(); // "target|port" → number of incoming edges
+
+    for (const edge of edges) {
+        const src = edge && edge.source && edge.source.nodeId;
+        const tgt = edge && edge.target && edge.target.nodeId;
+        const label = (edge && edge.id) || `${src} -> ${tgt}`;
+        if (!src || !tgt) {
+            return { valid: false, error: `Edge "${label}" must have source.nodeId and target.nodeId` };
+        }
+        for (const id of [src, tgt]) {
+            if (!topLevel.has(id) && !nested.has(id)) {
+                return { valid: false, error: `Edge "${label}" references unknown activity "${id}"` };
+            }
+        }
+        if (src === tgt) {
+            return { valid: false, error: `Edge "${label}" connects activity "${src}" to itself` };
+        }
+        // Branch-internal edges (ifElse/forEach children) are handled by the
+        // control activity; only top-level wiring is checked below.
+        if (!topLevel.has(src) || !topLevel.has(tgt)) continue;
+
+        const port = edge.target.port || 'input';
+        const key = `${tgt}|${port}`;
+        portCount.set(key, (portCount.get(key) || 0) + 1);
+        adj.get(src).push(tgt);
+        inDegree.set(tgt, inDegree.get(tgt) + 1);
+    }
+
+    for (const [key, count] of portCount) {
+        const [id, port] = key.split('|');
+        const actDef = getActivity(topLevel.get(id).type);
+        if (port === 'input2') {
+            if (!actDef || !actDef.secondInput) {
+                return { valid: false, error: `Activity "${id}" does not have a second input port` };
+            }
+            if (count > 1) {
+                return { valid: false, error: `Activity "${id}" has ${count} connections into its second input (maximum 1)` };
+            }
+        } else {
+            const max = actDef && actDef.maxInputs !== undefined ? actDef.maxInputs : 1;
+            if (count > max) {
+                return {
+                    valid: false,
+                    error: `Activity "${id}" has ${count} incoming connections but accepts at most ${max}. ` +
+                        'Remove the extra connections or merge the data first (e.g. with Union Datasets).'
+                };
+            }
+        }
+    }
+
+    // Cycle detection (Kahn): anything left over sits on, or behind, a cycle.
+    const queue = [...inDegree].filter(([, d]) => d === 0).map(([id]) => id);
+    let visited = 0;
+    while (queue.length > 0) {
+        const id = queue.shift();
+        visited++;
+        for (const child of adj.get(id)) {
+            inDegree.set(child, inDegree.get(child) - 1);
+            if (inDegree.get(child) === 0) queue.push(child);
+        }
+    }
+    if (visited < topLevel.size) {
+        const stuck = [...inDegree].filter(([, d]) => d > 0).map(([id]) => `"${id}"`);
+        return { valid: false, error: `Workflow connections form a cycle involving: ${stuck.join(', ')}` };
+    }
+
+    return { valid: true, error: null };
+}
+
+/**
  * Validate a complete workflow definition
  * @param {Object} workflowDef - Workflow definition
  * @returns {{ valid: boolean, error: string | null }}
@@ -370,11 +481,11 @@ function validateWorkflow(workflowDef) {
     if (duplicateIds.length > 0) {
         return { 
             valid: false, 
-            error: `Duplicate activity IDs found: ${duplicateIds.join(', ')}` 
+            error: `Duplicate activity IDs found: ${duplicateIds.join(', ')}`
         };
     }
 
-    return { valid: true, error: null };
+    return validateEdges(workflowDef);
 }
 
 /**
@@ -421,7 +532,9 @@ async function executeActivity(activity, context, inputDataset, engineOptions = 
             Object.assign(config, rawConfig);
         } else {
             for (const [key, value] of Object.entries(rawConfig)) {
-                config[key] = typeof value === 'string' ? context.interpolate(value) : value;
+                // ifElse flow expressions quote {{variables}} themselves (as JS literals)
+                const keepRaw = activity.type === 'ifElse' && key === 'expression';
+                config[key] = typeof value === 'string' && !keepRaw ? context.interpolate(value) : value;
             }
         }
 
@@ -429,14 +542,19 @@ async function executeActivity(activity, context, inputDataset, engineOptions = 
         const executePromise = actDef.execute(config, context, inputDataset, engineOptions);
 
         let result;
+        let timer = null;
         const races = [executePromise];
         if (signal) races.push(abortPromise(signal));
         if (timeoutMs > 0) {
             races.push(new Promise((_, reject) => {
-                setTimeout(() => reject(new Error(`Activity "${activity.id || activity.type}" timed out after ${timeoutMs}ms`)), timeoutMs);
+                timer = setTimeout(() => reject(new Error(`Activity "${activity.id || activity.type}" timed out after ${timeoutMs}ms`)), timeoutMs);
             }));
         }
-        result = await Promise.race(races);
+        try {
+            result = await Promise.race(races);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
 
         throwIfAborted(signal);
         return { success: true, dataset: result };
@@ -457,6 +575,14 @@ async function executeActivity(activity, context, inputDataset, engineOptions = 
             return executeActivity(activity, context, inputDataset, engineOptions, retryCount + 1);
         }
         
+        // Per-activity "continue on error": record the failure, pass the input
+        // through unchanged and let the workflow carry on.
+        if (activity.onError === 'continue' && context && typeof context.setVariable === 'function') {
+            context.setVariable('lastError', errorMessage);
+            context.setVariable('lastErrorActivity', activity.id || activity.type);
+            return { success: true, dataset: inputDataset, ignoredError: errorMessage };
+        }
+
         return { success: false, error: errorMessage };
     }
 }
@@ -472,6 +598,10 @@ async function executeActivity(activity, context, inputDataset, engineOptions = 
  */
 async function executeSteps(steps, context, inputDataset, results, engineOptions = {}) {
     let currentDataset = inputDataset;
+    // Graph inputs belong to the enclosing node, not to its nested steps.
+    // eslint-disable-next-line no-unused-vars
+    const { inputs, inputsByPort, ...nestedOptions } = engineOptions;
+    engineOptions = nestedOptions;
     const signal = engineOptions.signal || null;
 
     for (let i = 0; i < steps.length; i++) {
@@ -663,16 +793,20 @@ async function executeWorkflow(workflowDef, options = {}) {
         }
     }
 
-    // Build parent map: each node → its parent (the node whose output feeds into it)
-    const parentOf = new Map();
+    // Build incoming map: each node → [{ sourceId, port }] in edge order.
+    // Only edges between top-level activities carry data at this level
+    // (branch-internal edges are executed by the ifElse/forEach activity).
+    const incomingOf = new Map();
+    const addIncoming = (tgt, sourceId, port) => {
+        if (!incomingOf.has(tgt)) incomingOf.set(tgt, []);
+        incomingOf.get(tgt).push({ sourceId, port });
+    };
     if (hasEdges) {
-        // For each node, find the edge whose target is this node.
-        // If multiple edges target the same node, use the first one found
-        // (the engine passes one dataset per activity).
         for (const edge of edges) {
+            const src = edge.source.nodeId;
             const tgt = edge.target.nodeId;
-            if (!parentOf.has(tgt)) {
-                parentOf.set(tgt, edge.source.nodeId);
+            if (activityMap.has(src) && activityMap.has(tgt)) {
+                addIncoming(tgt, src, edge.target.port || 'input');
             }
         }
     } else {
@@ -680,7 +814,7 @@ async function executeWorkflow(workflowDef, options = {}) {
         for (let i = 1; i < total; i++) {
             const prevId = workflowDef.activities[i - 1].id || `activity_${i}`;
             const curId = workflowDef.activities[i].id || `activity_${i + 1}`;
-            parentOf.set(curId, prevId);
+            addIncoming(curId, prevId, 'input');
         }
     }
 
@@ -697,6 +831,9 @@ async function executeWorkflow(workflowDef, options = {}) {
 
     // ─── Execute each activity in topological order ────────────────────────
     let failedActivities = [];
+    const skippedActivities = [];
+    const ignoredErrors = [];
+    const blockedIds = new Set(); // failed or skipped: downstream nodes must not run
     const executedIds = new Set();
 
     for (const activityId of executionOrder) {
@@ -718,9 +855,34 @@ async function executeWorkflow(workflowDef, options = {}) {
             return { success: false, error: reason, results, variables: context.variables };
         }
 
-        // Determine input dataset: use the parent's output dataset
-        const parentId = parentOf.get(activityId);
-        const inputDataset = parentId ? (datasetResults.get(parentId) || null) : null;
+        // With stopOnError=false, a node whose upstream failed (or was itself
+        // skipped) has no valid input: skip it instead of running on null.
+        const incoming = incomingOf.get(activityId) || [];
+        const blockedBy = incoming.find((inc) => blockedIds.has(inc.sourceId));
+        if (blockedBy) {
+            blockedIds.add(activityId);
+            skippedActivities.push(activityId);
+            executedIds.add(activityId);
+            if (onStateChange) {
+                onStateChange(activityId, 'Skipped', {}, `Skipped because upstream activity "${blockedBy.sourceId}" did not complete`);
+            }
+            continue;
+        }
+
+        // Datasets by input port, in edge order. "inputDataset" is the primary
+        // one (port "input", else the first connection) for backward compatibility.
+        const inputsByPort = {};
+        const inputs = [];
+        for (const inc of incoming) {
+            const ds = datasetResults.get(inc.sourceId) || null;
+            if (!inputsByPort[inc.port]) inputsByPort[inc.port] = [];
+            inputsByPort[inc.port].push(ds);
+            inputs.push(ds);
+        }
+        const inputDataset = (inputsByPort.input && inputsByPort.input[0]) || inputs[0] || null;
+        const activityOptions = incoming.length > 0
+            ? { ...engineOptions, inputs, inputsByPort }
+            : engineOptions;
 
         try {
             // Reset per-activity stats so prior activity stats don't bleed through
@@ -733,13 +895,14 @@ async function executeWorkflow(workflowDef, options = {}) {
 
             // Execute the activity
             const actStartTime = Date.now();
-            const result = await executeActivity(activity, context, inputDataset, engineOptions);
+            const result = await executeActivity(activity, context, inputDataset, activityOptions);
             const executionTime = Date.now() - actStartTime;
             
             executedIds.add(activityId);
 
             if (!result.success) {
                 failedActivities.push(activityId);
+                blockedIds.add(activityId);
                 if (onStateChange) {
                     onStateChange(activityId, 'Failed', { executionTime }, result.error);
                 }
@@ -783,6 +946,10 @@ async function executeWorkflow(workflowDef, options = {}) {
             // Update state: Completed
             const stats = context.getActivityStats();
             stats.executionTime = executionTime;
+            if (result.ignoredError) {
+                stats.ignoredError = result.ignoredError;
+                ignoredErrors.push({ id: activityId, error: result.ignoredError });
+            }
             // Include a preview of the dataset for the webview data preview feature
             if (result.dataset && typeof result.dataset.getRowCount === 'function') {
                 const previewRows = Math.min(50, result.dataset.getRowCount());
@@ -799,6 +966,7 @@ async function executeWorkflow(workflowDef, options = {}) {
         } catch (error) {
             const errorMsg = error.message || String(error);
             failedActivities.push(activityId);
+            blockedIds.add(activityId);
             executedIds.add(activityId);
             
             if (onStateChange) {
@@ -818,11 +986,19 @@ async function executeWorkflow(workflowDef, options = {}) {
 
     // Return result with summary
     const success = failedActivities.length === 0;
-    return { 
-        success, 
+    let summary = null;
+    if (!success) {
+        summary = `${failedActivities.length} activity(s) failed: ${failedActivities.join(', ')}`;
+        if (skippedActivities.length > 0) {
+            summary += ` (${skippedActivities.length} skipped: ${skippedActivities.join(', ')})`;
+        }
+    }
+    return {
+        success,
         results,
-        error: success ? null : `${failedActivities.length} activity(s) failed: ${failedActivities.join(', ')}`,
-        variables: context.variables
+        error: summary,
+        variables: context.variables,
+        ...(ignoredErrors.length > 0 ? { ignoredErrors } : {})
     };
 }
 

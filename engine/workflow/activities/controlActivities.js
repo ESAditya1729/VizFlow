@@ -12,7 +12,27 @@ const { validateConfig } = require('./shared');
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 const VALID_OPERATORS = ['==', '!=', '>', '>=', '<', '<=', 'contains', 'startsWith', 'endsWith', 'isEmpty', 'isNotEmpty', 'regex'];
-const VALID_SOURCE_TYPES = ['static', 'column', 'expression', 'variable', 'jsonPath'];
+const VALID_SOURCE_TYPES = ['static', 'column', 'expression', 'variable', 'jsonPath', 'rowCount', 'columnCount', 'columnNames'];
+
+/**
+ * Evaluate a flow-level condition expression. {{variable}} placeholders are
+ * replaced by JSON literals (strings are quoted), and `rowCount`, `columns`
+ * and `vars` are available as plain identifiers.
+ */
+function evaluateCondition(expression, context, dataset) {
+    const vars = (context && context.variables) || {};
+    const source = String(expression).replace(/\{\{([^}]+)\}\}/g, (_m, name) => {
+        const v = templateService.getPath(vars, name.trim());
+        return v === undefined ? 'undefined' : JSON.stringify(v);
+    });
+    const rowCount = dataset ? dataset.getRowCount() : 0;
+    const columns = dataset ? dataset.getColumns() : [];
+    try {
+        return !!new Function('rowCount', 'columns', 'vars', `return (${source});`)(rowCount, columns, vars);
+    } catch (error) {
+        throw new Error(`If-Else activity: Cannot evaluate condition "${expression}" - ${error.message}`);
+    }
+}
 
 // ─── Helper Functions ───────────────────────────────────────────────────────
 
@@ -314,21 +334,41 @@ controlActivities.push({
 controlActivities.push({
     type: 'ifElse',
     displayName: '🔀 If-Else Block',
-    description: 'Splits rows by condition: matching rows go through the THEN branch, non-matching through the ELSE branch.',
+    description: 'Splits rows by condition: matching rows go through the THEN branch, non-matching through the ELSE branch. In "Flow Expression" mode the whole dataset goes down one branch based on a variable / row-count expression. Connect the Merged output to continue after the branches.',
     category: 'Control',
     configRequirements: [
+        {
+            name: 'conditionType',
+            label: 'Condition Type',
+            type: 'select',
+            required: false,
+            options: [
+                { label: 'Row Condition (per row)', value: 'row' },
+                { label: 'Flow Expression (whole dataset)', value: 'expression' }
+            ],
+            defaultValue: 'row',
+            description: 'Split rows by a column condition, or send everything down one branch based on an expression'
+        },
+        {
+            name: 'expression',
+            label: 'Flow Expression',
+            type: 'string',
+            required: false,
+            description: 'Flow Expression mode: JavaScript condition using rowCount, columns and {{variables}}, e.g. rowCount > 0 && {{fileExists}}',
+            placeholder: 'rowCount > 0'
+        },
         {
             name: 'column',
             label: 'Column',
             type: 'string',
-            required: true,
-            description: 'Column to evaluate the condition on'
+            required: false,
+            description: 'Row Condition mode: column to evaluate the condition on'
         },
         {
             name: 'operator',
             label: 'Operator',
             type: 'select',
-            required: true,
+            required: false,
             options: [
                 { label: 'Equal To (==)', value: '==' },
                 { label: 'Not Equal To (!=)', value: '!=' },
@@ -365,32 +405,43 @@ controlActivities.push({
             throw new Error('If-Else activity: Input dataset is required');
         }
 
-        const { column, operator, value = '', caseSensitive = true } = config;
-        validateConfig({ column, operator }, ['column', 'operator'], 'If-Else');
-
-        // Validate operator
-        if (!VALID_OPERATORS.includes(operator)) {
-            throw new Error(`If-Else activity: Unsupported operator "${operator}"`);
-        }
-
-        // Check if value is required
-        const operatorsRequiringValue = ['==', '!=', '>', '>=', '<', '<=', 'contains', 'startsWith', 'endsWith', 'regex'];
-        if (operatorsRequiringValue.includes(operator) && (value === undefined || value === '')) {
-            throw new Error(`If-Else activity: "value" is required for operator "${operator}"`);
-        }
-
+        const { column, operator, value = '', caseSensitive = true, conditionType = 'row', expression } = config;
         const cols = inputDataset.getColumns();
 
         // Split rows
         const thenRows = [];
         const elseRows = [];
 
-        for (const row of inputDataset.rows) {
-            const matches = matchesCondition(row, column, operator, value, caseSensitive);
-            if (matches) {
-                thenRows.push(row);
+        let expressionResult = null;
+        if (conditionType === 'expression') {
+            validateConfig({ expression }, ['expression'], 'If-Else');
+            expressionResult = evaluateCondition(expression, context, inputDataset);
+            if (expressionResult) {
+                thenRows.push(...inputDataset.rows);
             } else {
-                elseRows.push(row);
+                elseRows.push(...inputDataset.rows);
+            }
+        } else {
+            validateConfig({ column, operator }, ['column', 'operator'], 'If-Else');
+
+            // Validate operator
+            if (!VALID_OPERATORS.includes(operator)) {
+                throw new Error(`If-Else activity: Unsupported operator "${operator}"`);
+            }
+
+            // Check if value is required
+            const operatorsRequiringValue = ['==', '!=', '>', '>=', '<', '<=', 'contains', 'startsWith', 'endsWith', 'regex'];
+            if (operatorsRequiringValue.includes(operator) && (value === undefined || value === '')) {
+                throw new Error(`If-Else activity: "value" is required for operator "${operator}"`);
+            }
+
+            for (const row of inputDataset.rows) {
+                const matches = matchesCondition(row, column, operator, value, caseSensitive);
+                if (matches) {
+                    thenRows.push(row);
+                } else {
+                    elseRows.push(row);
+                }
             }
         }
 
@@ -427,8 +478,10 @@ controlActivities.push({
                 thenRows: thenRows.length,
                 elseRows: elseRows.length,
                 outputRowCount: outputDataset.getRowCount(),
-                conditionColumn: column,
-                conditionOperator: operator
+                conditionColumn: conditionType === 'expression' ? undefined : column,
+                conditionOperator: conditionType === 'expression' ? undefined : operator,
+                conditionExpression: conditionType === 'expression' ? expression : undefined,
+                branchTaken: conditionType === 'expression' ? (expressionResult ? 'then' : 'else') : undefined
             });
         }
 
@@ -618,7 +671,10 @@ controlActivities.push({
                 { label: '📊 From Column (first row)', value: 'column' },
                 { label: '📈 From Expression', value: 'expression' },
                 { label: '📋 From Previous Variable', value: 'variable' },
-                { label: '🔍 From JSON Path', value: 'jsonPath' }
+                { label: '🔍 From JSON Path', value: 'jsonPath' },
+                { label: '🔢 Row Count of Input', value: 'rowCount' },
+                { label: '🔢 Column Count of Input', value: 'columnCount' },
+                { label: '🔢 Column Names of Input (comma-separated)', value: 'columnNames' }
             ],
             description: 'Where to get the value from'
         },
@@ -711,6 +767,18 @@ controlActivities.push({
                 if (resultValue === undefined || resultValue === null) {
                     resultValue = defaultValue;
                 }
+                break;
+
+            case 'rowCount':
+                resultValue = inputDataset ? inputDataset.getRowCount() : 0;
+                break;
+
+            case 'columnCount':
+                resultValue = inputDataset ? inputDataset.getColumns().length : 0;
+                break;
+
+            case 'columnNames':
+                resultValue = inputDataset ? inputDataset.getColumns().join(',') : '';
                 break;
 
             case 'variable':
@@ -1066,6 +1134,31 @@ controlActivities.push({
         }
 
         return outputDataset;
+    }
+});
+
+
+// ─── Fail Workflow Activity ─────────────────────────────────────────────────
+// Placed in an If-Else branch (Flow Expression mode) to stop a run with a clear
+// message when a precondition is not met. Combine with a node's "Continue on
+// error" setting to turn it into a soft warning.
+controlActivities.push({
+    type: 'failWorkflow',
+    displayName: '⛔ Fail Workflow',
+    description: 'Stops the run with a custom error message. Use it in an If-Else branch to enforce preconditions (e.g. "input file is empty").',
+    category: 'Control',
+    configRequirements: [
+        {
+            name: 'message',
+            label: 'Error Message',
+            type: 'string',
+            required: true,
+            description: 'Message shown as the failure reason (supports {{variable}} placeholders)'
+        }
+    ],
+    async execute(config) {
+        validateConfig({ message: config.message }, ['message'], 'Fail Workflow');
+        throw new Error(String(config.message));
     }
 });
 

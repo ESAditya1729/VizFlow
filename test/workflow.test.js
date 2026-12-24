@@ -1646,6 +1646,184 @@ suite('Workflow Engine Test Suite', () => {
         await fs.promises.unlink(rightJsonPath);
     });
 
+    // ─── Connectors / graph engine ───────────────────────────────────────────
+
+    const edge = (id, from, to, tgtPort = 'input', srcPort = 'output') => ({
+        id,
+        source: { nodeId: from, port: srcPort },
+        target: { nodeId: to, port: tgtPort }
+    });
+
+    test('Validation rejects unknown nodes, self-loops, cycles and over-connected inputs', () => {
+        const acts = [
+            { id: 'a', type: 'readCsv', config: { filePath: inputCsvPath } },
+            { id: 'b', type: 'limitRows', config: { count: 1 } },
+            { id: 'c', type: 'limitRows', config: { count: 1 } }
+        ];
+        const check = (edges) => validateWorkflow({ activities: acts, edges });
+
+        assert.strictEqual(check([edge('e1', 'a', 'b'), edge('e2', 'b', 'c')]).valid, true);
+        assert.match(check([edge('e1', 'a', 'ghost')]).error, /unknown activity "ghost"/);
+        assert.match(check([edge('e1', 'b', 'b')]).error, /to itself/);
+        assert.match(check([edge('e2', 'b', 'c'), edge('e3', 'c', 'b')]).error, /cycle/);
+        // limitRows accepts a single input; two connections are rejected with guidance
+        assert.match(check([edge('e1', 'a', 'c'), edge('e2', 'b', 'c')]).error, /at most 1/);
+        // only activities that declare a second input accept "input2"
+        assert.match(check([edge('e1', 'a', 'b', 'input2')]).error, /second input/);
+    });
+
+    test('unionDatasets stacks several connected inputs and joinDatasets reads a connected right input', async () => {
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'r1', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'r2', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'u', type: 'unionDatasets', config: { sourceColumn: 'src' } },
+                { id: 'lookup', type: 'selectColumns', config: { columns: 'name,salary' } },
+                { id: 'j', type: 'joinDatasets', config: { leftKey: 'name', joinType: 'inner', columnPrefix: 'r_' } }
+            ],
+            edges: [
+                edge('e1', 'r1', 'u'), edge('e2', 'r2', 'u'),
+                edge('e3', 'u', 'j'), edge('e4', 'r2', 'lookup'), edge('e5', 'lookup', 'j', 'input2')
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        const union = execution.results.u.dataset;
+        assert.strictEqual(union.getRowCount(), 10);
+        assert.deepStrictEqual([...new Set(union.rows.map(r => r.src))], [1, 2]);
+        const joined = execution.results.j.dataset;
+        assert.ok(joined.getColumns().includes('r_salary'), 'right input columns are joined');
+        assert.ok(joined.getRowCount() > 10, 'duplicate names fan out through the join');
+    });
+
+    test('stopOnError=false skips downstream nodes of a failed node but still runs independent branches', async () => {
+        const states = {};
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'bad', type: 'readCsv', config: { filePath: path.join(testDir, 'does_not_exist.csv') } },
+                { id: 'after_bad', type: 'limitRows', config: { count: 1 } },
+                { id: 'good', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'after_good', type: 'limitRows', config: { count: 2 } }
+            ],
+            edges: [edge('e1', 'bad', 'after_bad'), edge('e2', 'good', 'after_good')]
+        }, { stopOnError: false, onStateChange: (id, state) => { states[id] = state; } });
+
+        assert.strictEqual(execution.success, false);
+        assert.strictEqual(states.bad, 'Failed');
+        assert.strictEqual(states.after_bad, 'Skipped');
+        assert.strictEqual(states.after_good, 'Completed');
+        assert.strictEqual(execution.results.after_good.dataset.getRowCount(), 2);
+        assert.match(execution.error, /1 skipped: after_bad/);
+    });
+
+    test('onError "continue" passes the input through and records {{lastError}}', async () => {
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'risky', type: 'failWorkflow', onError: 'continue', config: { message: 'boom' } },
+                { id: 'tail', type: 'limitRows', config: { count: 3 } }
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        assert.strictEqual(execution.variables.lastError, 'boom');
+        assert.strictEqual(execution.variables.lastErrorActivity, 'risky');
+        assert.strictEqual(execution.results.tail.dataset.getRowCount(), 3);
+        assert.strictEqual(execution.ignoredErrors.length, 1);
+    });
+
+    test('ifElse flow expression picks a branch and the merged output feeds a following activity', async () => {
+        const run = async (threshold) => executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'count', type: 'setVariable', config: { variableName: 'n', sourceType: 'rowCount' } },
+                {
+                    id: 'branch',
+                    type: 'ifElse',
+                    config: {
+                        conditionType: 'expression',
+                        expression: `{{n}} > ${threshold}`,
+                        thenSteps: [{ id: 'then_limit', type: 'limitRows', config: { count: 2 } }],
+                        elseSteps: []
+                    }
+                },
+                { id: 'tag', type: 'addColumn', config: { columnName: 'flag', valueType: 'constant', value: 'x' } }
+            ],
+            edges: [
+                edge('e1', 'read', 'count'), edge('e2', 'count', 'branch'),
+                edge('e3', 'branch', 'then_limit', 'input', 'then'),
+                edge('e4', 'branch', 'tag')
+            ]
+        });
+        const taken = await run(3); // 5 rows > 3 → THEN branch → limited to 2
+        assert.strictEqual(taken.success, true, taken.error);
+        assert.strictEqual(taken.results.tag.dataset.getRowCount(), 2);
+        assert.strictEqual(taken.results.tag.dataset.rows[0].flag, 'x');
+        const skipped = await run(10); // 5 rows > 10 is false → ELSE (empty) → all rows kept
+        assert.strictEqual(skipped.results.tag.dataset.getRowCount(), 5);
+    });
+
+    // ─── New everyday activities ─────────────────────────────────────────────
+
+    test('column and row tools: rename, drop, add, fill, limit', async () => {
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'rename', type: 'renameColumns', config: { mapping: 'name=Name\nsalary=Pay' } },
+                { id: 'drop', type: 'dropColumns', config: { columns: 'age' } },
+                { id: 'calc', type: 'addColumn', config: { columnName: 'Bonus', valueType: 'expression', expression: 'row.Pay * 0.1' } },
+                { id: 'num', type: 'addColumn', config: { columnName: 'n', valueType: 'rowNumber' } },
+                { id: 'copy', type: 'addColumn', config: { columnName: 'Pay2', valueType: 'copyColumn', sourceColumn: 'Pay' } },
+                { id: 'blank', type: 'addColumn', config: { columnName: 'note', valueType: 'constant', value: '' } },
+                { id: 'fill', type: 'fillNulls', config: { fillValue: 'n/a', columns: 'note' } },
+                { id: 'limit', type: 'limitRows', config: { count: 2, from: 'bottom' } }
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        const ds = execution.results.limit.dataset;
+        assert.deepStrictEqual(ds.getColumns(), ['id', 'Name', 'Pay', 'Bonus', 'n', 'Pay2', 'note']);
+        assert.strictEqual(ds.getRowCount(), 2);
+        assert.strictEqual(ds.rows[1].Name, 'Eve');
+        assert.strictEqual(ds.rows[1].n, 5);
+        assert.strictEqual(ds.rows[1].note, 'n/a');
+        assert.strictEqual(Number(ds.rows[1].Bonus), 4500);
+    });
+
+    test('readText, readJson and fileOperation replace common PowerShell file steps', async () => {
+        const dir = path.join(testDir, 'fileops');
+        await fs.promises.rm(dir, { recursive: true, force: true });
+        await fs.promises.mkdir(dir, { recursive: true });
+        await fs.promises.writeFile(path.join(dir, 'a.txt'), 'one\n\ntwo\r\nthree\n', 'utf8');
+        await fs.promises.writeFile(path.join(dir, 'd.json'), JSON.stringify({ data: { items: [{ k: 1 }, { k: 2, z: 'q' }] } }), 'utf8');
+
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'mk', type: 'fileOperation', config: { operation: 'createFolder', sourcePath: path.join(dir, 'out', 'deep') } },
+                { id: 'cp', type: 'fileOperation', config: { operation: 'copy', sourcePath: path.join(dir, 'a.txt'), destinationPath: path.join(dir, 'out', 'b.txt') } },
+                { id: 'mv', type: 'fileOperation', config: { operation: 'move', sourcePath: path.join(dir, 'out', 'b.txt'), destinationPath: path.join(dir, 'out', 'c.txt') } },
+                { id: 'ex', type: 'fileOperation', config: { operation: 'exists', sourcePath: path.join(dir, 'out', 'c.txt'), variableName: 'hasC' } },
+                { id: 'rt', type: 'readText', config: { filePath: path.join(dir, 'out', 'c.txt'), variableName: 'whole' } },
+                { id: 'rj', type: 'readJson', config: { filePath: path.join(dir, 'd.json'), dataPath: 'data.items' } },
+                { id: 'rm', type: 'fileOperation', config: { operation: 'delete', sourcePath: path.join(dir, 'out') } },
+                { id: 'ex2', type: 'fileOperation', config: { operation: 'exists', sourcePath: path.join(dir, 'out'), variableName: 'hasOut' } }
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        assert.strictEqual(execution.variables.hasC, true);
+        assert.strictEqual(execution.variables.hasOut, false);
+        assert.deepStrictEqual(execution.results.rt.dataset.rows.map(r => r.line), ['one', 'two', 'three']);
+        assert.ok(execution.variables.whole.includes('three'));
+        assert.deepStrictEqual(execution.results.rj.dataset.getColumns(), ['k', 'z']);
+        assert.strictEqual(execution.results.rj.dataset.getRowCount(), 2);
+
+        // Copy refuses to clobber an existing destination unless overwrite is set
+        const clobber = await executeWorkflow({
+            activities: [{ id: 'cp2', type: 'fileOperation', config: { operation: 'copy', sourcePath: path.join(dir, 'a.txt'), destinationPath: path.join(dir, 'd.json') } }]
+        });
+        assert.strictEqual(clobber.success, false);
+        assert.match(clobber.error, /already exists/);
+        await fs.promises.rm(dir, { recursive: true, force: true });
+    });
+
+
     test('AI context artifacts (catalog + schema) match the live activity registry', async () => {
         const gen = require('../scripts/generate-ai-context');
         const { activities } = gen.getActivities();
