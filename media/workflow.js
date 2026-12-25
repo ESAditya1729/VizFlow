@@ -649,14 +649,40 @@
 
   // ─── LOGGING ─────────────────────────────────────────────────────────────────
 
-  function logLine(text, level = 'info') {
-    // Check filter
-    if (logLevelFilter !== 'all' && level !== logLevelFilter) return;
+  function logLine(text, level = 'info', detail = '') {
+    const normalizedLevel = level === 'warn' ? 'warning' : level;
+    const symbols = { info: '·', success: '✓', warning: '!', error: '×' };
+    const shouldScroll = logPanel.scrollHeight - logPanel.scrollTop - logPanel.clientHeight < 24;
 
     const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
     const line = document.createElement('div');
-    line.className = `log-line ${level}`;
-    line.innerHTML = `<span class="log-ts">${ts}</span>${esc(text)}`;
+    line.className = `log-line ${normalizedLevel}`;
+    line.dataset.level = normalizedLevel;
+
+    const marker = document.createElement('span');
+    marker.className = 'log-marker';
+    marker.setAttribute('aria-hidden', 'true');
+    marker.textContent = symbols[normalizedLevel] || symbols.info;
+
+    const timestamp = document.createElement('time');
+    timestamp.className = 'log-ts';
+    timestamp.textContent = ts;
+
+    const copy = document.createElement('span');
+    copy.className = 'log-copy';
+    const message = document.createElement('span');
+    message.className = 'log-message';
+    message.textContent = text;
+    copy.appendChild(message);
+    if (detail) {
+      const detailEl = document.createElement('span');
+      detailEl.className = 'log-detail';
+      detailEl.textContent = detail;
+      copy.appendChild(detailEl);
+    }
+
+    line.append(marker, timestamp, copy);
+    line.style.display = logLevelFilter === 'all' || normalizedLevel === logLevelFilter ? '' : 'none';
     
     const empty = logPanel.querySelector('.log-empty');
     if (empty) empty.remove();
@@ -668,7 +694,17 @@
       logPanel.removeChild(logPanel.firstChild);
     }
     
-    logPanel.scrollTop = logPanel.scrollHeight;
+    if (shouldScroll) logPanel.scrollTop = logPanel.scrollHeight;
+
+    const entryCount = logPanel.querySelectorAll('.log-line').length;
+    const entryCountEl = $('logEntryCount');
+    if (entryCountEl) entryCountEl.textContent = `${entryCount} ${entryCount === 1 ? 'entry' : 'entries'}`;
+    const alertCount = logPanel.querySelectorAll('.log-line.warning, .log-line.error').length;
+    const alertCountEl = $('logAlertCount');
+    if (alertCountEl) {
+      alertCountEl.hidden = alertCount === 0;
+      alertCountEl.textContent = `${alertCount} ${alertCount === 1 ? 'alert' : 'alerts'}`;
+    }
     
     // Update status
     const statusText = document.querySelector('.log-status-text');
@@ -683,6 +719,9 @@
 
   function clearLog() {
     logPanel.innerHTML = `<div class="log-empty">Log cleared.</div>`;
+    $('logEntryCount').textContent = '0 entries';
+    $('logAlertCount').hidden = true;
+    $('logAlertCount').textContent = '';
     const statusText = document.querySelector('.log-status-text');
     if (statusText) statusText.textContent = 'Ready';
     const statusTime = document.querySelector('.log-status-time');
@@ -1911,15 +1950,11 @@
   btnToggleLog.addEventListener('click', () => {
     const container = document.querySelector('.log-container');
     isLogCollapsed = !isLogCollapsed;
-    if (isLogCollapsed) {
-      container.style.maxHeight = '0px';
-      container.style.overflow = 'hidden';
-      btnToggleLog.textContent = '▸';
-    } else {
-      container.style.maxHeight = '200px';
-      container.style.overflow = '';
-      btnToggleLog.textContent = '▾';
-    }
+    container.classList.toggle('is-collapsed', isLogCollapsed);
+    btnToggleLog.textContent = isLogCollapsed ? '▸' : '▾';
+    btnToggleLog.title = isLogCollapsed ? 'Expand execution log' : 'Collapse execution log';
+    btnToggleLog.setAttribute('aria-label', btnToggleLog.title);
+    btnToggleLog.setAttribute('aria-expanded', String(!isLogCollapsed));
   });
 
   // Log level filter
@@ -1928,7 +1963,7 @@
     // Re-render log with filter
     const lines = logPanel.querySelectorAll('.log-line');
     lines.forEach(line => {
-      const level = line.className.replace('log-line ', '');
+      const level = line.dataset.level;
       line.style.display = (logLevelFilter === 'all' || level === logLevelFilter) ? '' : 'none';
     });
   });
@@ -2016,9 +2051,19 @@
         }
         dagRenderAll();
         renderCanvas();
-        const sym = { Completed: '✓', Failed: '✗', Running: '…', Skipped: '⤼' }[msg.state] || '·';
-        const level = msg.state === 'Failed' ? 'error' : msg.state === 'Completed' ? 'success' : 'info';
-        logLine(`${sym} ${msg.activityId} → ${msg.state}${msg.error ? ': ' + msg.error : ''}`, level);
+        const displayName = (dagNode && dagNode.displayName) || (step && step.displayName) ||
+          (activities.find(activity => activity.type === ((dagNode && dagNode.type) || (step && step.type))) || {}).displayName ||
+          msg.activityId;
+        const level = msg.state === 'Failed' ? 'error' : msg.state === 'Completed' ? 'success' : msg.state === 'Skipped' ? 'warning' : 'info';
+        const details = [displayName, msg.activityId];
+        if (msg.stats && Number.isFinite(msg.stats.executionTime)) {
+          details.push(`${msg.stats.executionTime} ms`);
+        }
+        if (msg.stats && msg.stats.preview && Number.isFinite(msg.stats.preview.rowCount)) {
+          details.push(`${msg.stats.preview.rowCount} rows`);
+        }
+        const stateMessage = msg.state === 'Failed' && msg.error ? `Failed: ${msg.error}` : msg.state;
+        logLine(stateMessage, level, details.join(' · '));
         break;
       }
 

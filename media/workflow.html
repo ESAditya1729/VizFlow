@@ -213,7 +213,11 @@
     <!-- ═══ LOG PANEL ═══ -->
     <div class="log-container">
       <div class="log-header">
-        <span class="log-title">📋 Execution Log</span>
+        <div class="log-heading">
+          <span class="log-title">Execution Log</span>
+          <span class="log-count" id="logEntryCount">0 entries</span>
+          <span class="log-alert-count" id="logAlertCount" hidden></span>
+        </div>
         <div class="log-actions">
           <span class="log-level-filter">
             <select id="logLevelFilter" aria-label="Log level filter">
@@ -224,14 +228,14 @@
               <option value="error">Error</option>
             </select>
           </span>
-          <button class="btn-icon" id="btnToggleLog" title="Toggle log" aria-label="Toggle log">▾</button>
+          <button class="btn-icon" id="btnToggleLog" title="Collapse execution log" aria-label="Collapse execution log" aria-expanded="true">▾</button>
           <button class="btn-icon" id="btnClearLog" title="Clear log" aria-label="Clear log">✕</button>
         </div>
       </div>
       <div class="log-panel" id="logPanel" role="log" aria-label="Execution log">
         <div class="log-empty">Ready — build a workflow and click Run.</div>
       </div>
-      <div class="log-status" id="logStatus">
+      <div class="log-status" id="logStatus" aria-live="polite">
         <span class="log-status-text">Ready</span>
         <span class="log-status-time" id="logStatusTime"></span>
       </div>
