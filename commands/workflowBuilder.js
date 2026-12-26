@@ -16,8 +16,14 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const { getActivities } = require('../engine/workflow/activityRegistry');
-const { executeWorkflow, validateWorkflow } = require('../engine/workflow/workflowEngine');
+const { getActivities, getActivity } = require('../engine/workflow/activityRegistry');
+const {
+    executeWorkflow,
+    validateWorkflow,
+    createPreviewWorkflow,
+    createWorkflowUntilStep
+} = require('../engine/workflow/workflowEngine');
+const { getWorkflowTemplates } = require('../services/workflowTemplates');
 
 // Lazy reference to the scheduler command — set by extension.js after both are created
 let _openSchedulerWithWorkflow = null;
@@ -28,6 +34,9 @@ const PANEL_TYPE = 'vizflowWorkflow';
 const PANEL_TITLE = 'VizFlow — Workflow Builder';
 const MAX_RETRY_ATTEMPTS = 3;
 const MESSAGE_TIMEOUT_MS = 30000;
+const PARAMETER_SET_KEY_PREFIX = 'vizflow.workflowParameterSets.v1.';
+const MAX_PARAMETER_SETS = 20;
+const MAX_PARAMETER_SET_BYTES = 256 * 1024;
 
 // Abort controller for the currently running workflow (module scope because
 // handleRun / handleStop live outside the panel factory)
@@ -195,7 +204,31 @@ async function handleMessage(panel, message, context, initialOpenFilePath) {
             break;
 
         case 'run':
-            await handleRun(panel, message.workflow, context);
+            await handleRun(panel, message.workflow, context, message.parameters);
+            break;
+
+        case 'preflight':
+            await handlePreflight(panel, message.workflow, context, message.runUntilActivityId);
+            break;
+
+        case 'previewStep':
+            await handleRun(panel, message.workflow, context, message.parameters, message.activityId);
+            break;
+
+        case 'runUntilStep':
+            await handleRun(panel, message.workflow, context, message.parameters, null, message.activityId);
+            break;
+
+        case 'loadParameterSets':
+            await handleLoadParameterSets(panel, message, context);
+            break;
+
+        case 'saveParameterSet':
+            await handleSaveParameterSet(panel, message, context);
+            break;
+
+        case 'deleteParameterSet':
+            await handleDeleteParameterSet(panel, message, context);
             break;
 
         case 'stop':
@@ -278,6 +311,7 @@ async function handleReady(panel, openFilePath) {
     panel.webview.postMessage({
         type: 'init',
         activities: enhanceActivitiesWithDynamicOptions(enhancedActivities),
+        templates: getWorkflowTemplates(),
         workflow,
         filePath
     });
@@ -433,6 +467,150 @@ async function handlePreviewXmlMapping(panel, message, context) {
     }
 }
 
+async function handlePreflight(panel, workflowDef, context, runUntilActivityId = null) {
+    const issues = [];
+    let checkedWorkflow = workflowDef;
+    if (runUntilActivityId) {
+        try {
+            checkedWorkflow = createWorkflowUntilStep(workflowDef, runUntilActivityId);
+        } catch (error) {
+            issues.push({
+                severity: 'error',
+                activityId: runUntilActivityId,
+                message: error.message || String(error)
+            });
+            panel.webview.postMessage({ type: 'preflightResult', issues, runUntilActivityId });
+            return;
+        }
+    }
+
+    const validation = validateWorkflow(checkedWorkflow);
+    if (!validation.valid) {
+        const activityMatch = validation.error && validation.error.match(/Activity "([^"]+)"/);
+        issues.push({
+            severity: 'error',
+            activityId: activityMatch ? activityMatch[1] : null,
+            message: validation.error || 'Workflow validation failed.'
+        });
+        panel.webview.postMessage({ type: 'preflightResult', issues, runUntilActivityId });
+        return;
+    }
+
+    const activities = checkedWorkflow.activities;
+    const edges = Array.isArray(checkedWorkflow.edges) ? checkedWorkflow.edges : [];
+    const hasEdges = edges.length > 0;
+    const incoming = new Set(edges.map((edge) => edge && edge.target && edge.target.nodeId).filter(Boolean));
+    const workspaceRoot = resolveWorkspaceRoot(context);
+
+    activities.forEach((activity, index) => {
+        const id = activity.id || `activity_${index + 1}`;
+        const definition = getActivity(activity.type);
+        if (!definition) return;
+
+        if (hasEdges && definition.category !== 'Input' && !incoming.has(id)) {
+            issues.push({
+                severity: 'warning',
+                activityId: id,
+                message: `${activity.displayName || definition.displayName || activity.type} has no input connection and may run without data.`
+            });
+        }
+
+        if (definition.category !== 'Output') return;
+        const outputField = (definition.configRequirements || []).find((field) =>
+            field.name === 'filePath' && field.type === 'file'
+        );
+        const outputPath = outputField && activity.config && activity.config[outputField.name];
+        if (!outputPath || typeof outputPath !== 'string' || outputPath.includes('{{')) return;
+        if (activity.config.overwrite === false) return;
+
+        const resolvedPath = path.isAbsolute(outputPath)
+            ? outputPath
+            : path.join(workspaceRoot, outputPath);
+        if (fs.existsSync(resolvedPath)) {
+            issues.push({
+                severity: 'warning',
+                activityId: id,
+                message: `Output file already exists and may be overwritten: ${outputPath}`
+            });
+        }
+    });
+
+    panel.webview.postMessage({ type: 'preflightResult', issues, runUntilActivityId });
+}
+
+function getParameterSetStorageKey(workflowIdentity) {
+    const identity = typeof workflowIdentity === 'string' && workflowIdentity.trim()
+        ? workflowIdentity.trim()
+        : 'unnamed-workflow';
+    const digest = crypto.createHash('sha256').update(identity).digest('hex');
+    return PARAMETER_SET_KEY_PREFIX + digest;
+}
+
+function readParameterSets(context, workflowIdentity) {
+    const stored = context.workspaceState.get(getParameterSetStorageKey(workflowIdentity), []);
+    return Array.isArray(stored)
+        ? stored.filter((entry) => entry && typeof entry.name === 'string' && entry.values && typeof entry.values === 'object')
+        : [];
+}
+
+async function handleLoadParameterSets(panel, message, context) {
+    const sets = readParameterSets(context, message.workflowIdentity)
+        .map(({ name, values, updatedAt }) => ({ name, values, updatedAt }));
+    panel.webview.postMessage({ type: 'parameterSets', sets });
+}
+
+async function handleSaveParameterSet(panel, message, context) {
+    const name = typeof message.name === 'string' ? message.name.trim() : '';
+    if (!name) {
+        panel.webview.postMessage({ type: 'parameterSetError', message: 'Enter a name for this parameter set.' });
+        return;
+    }
+
+    const declared = message.workflow && Array.isArray(message.workflow.parameters)
+        ? message.workflow.parameters
+        : [];
+    if (declared.length === 0) {
+        panel.webview.postMessage({ type: 'parameterSetError', message: 'This workflow has no declared parameters to save.' });
+        return;
+    }
+    const values = message.values && typeof message.values === 'object' ? message.values : {};
+    const safeValues = {};
+    for (const parameter of declared) {
+        if (!parameter || !parameter.name || parameter.sensitive) continue;
+        if (Object.prototype.hasOwnProperty.call(values, parameter.name)) {
+            safeValues[parameter.name] = values[parameter.name];
+        }
+    }
+
+    const serialized = JSON.stringify(safeValues);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_PARAMETER_SET_BYTES) {
+        panel.webview.postMessage({ type: 'parameterSetError', message: 'Parameter set is too large to save (maximum 256 KB).' });
+        return;
+    }
+
+    const sets = readParameterSets(context, message.workflowIdentity)
+        .filter((entry) => entry.name !== name);
+    if (sets.length >= MAX_PARAMETER_SETS) {
+        panel.webview.postMessage({
+            type: 'parameterSetError',
+            message: `You can save up to ${MAX_PARAMETER_SETS} parameter sets for each workflow. Delete one before adding another.`
+        });
+        return;
+    }
+
+    sets.push({ name, values: safeValues, updatedAt: new Date().toISOString() });
+    await context.workspaceState.update(getParameterSetStorageKey(message.workflowIdentity), sets);
+    panel.webview.postMessage({ type: 'parameterSetSaved', sets });
+}
+
+async function handleDeleteParameterSet(panel, message, context) {
+    const name = typeof message.name === 'string' ? message.name : '';
+    const sets = readParameterSets(context, message.workflowIdentity)
+        .filter((entry) => entry.name !== name);
+    await context.workspaceState.update(getParameterSetStorageKey(message.workflowIdentity), sets);
+    panel.webview.postMessage({ type: 'parameterSetDeleted', sets });
+}
+
 /**
  * Enhanced activities with paramsHint for operations
  */
@@ -456,7 +634,14 @@ function enhanceActivitiesWithParamsHint(activities) {
 /**
  * Runs the workflow definition and streams state changes back to the WebView.
  */
-async function handleRun(panel, workflowDef, context) {
+async function handleRun(
+    panel,
+    workflowDef,
+    context,
+    parameters = {},
+    previewActivityId = null,
+    runUntilActivityId = null
+) {
     if (!workflowDef || !workflowDef.activities || workflowDef.activities.length === 0) {
         panel.webview.postMessage({
             type: 'error',
@@ -465,11 +650,46 @@ async function handleRun(panel, workflowDef, context) {
         return;
     }
 
+    let executionWorkflow = workflowDef;
+    const completionType = previewActivityId
+        ? 'previewComplete'
+        : runUntilActivityId ? 'runUntilComplete' : 'runComplete';
+    if (previewActivityId) {
+        try {
+            executionWorkflow = createPreviewWorkflow(workflowDef, previewActivityId);
+        } catch (error) {
+            panel.webview.postMessage({
+                type: 'previewComplete',
+                activityId: previewActivityId,
+                success: false,
+                error: error.message || String(error),
+                trace: []
+            });
+            return;
+        }
+    } else if (runUntilActivityId) {
+        try {
+            executionWorkflow = createWorkflowUntilStep(workflowDef, runUntilActivityId);
+        } catch (error) {
+            panel.webview.postMessage({
+                type: completionType,
+                activityId: runUntilActivityId,
+                success: false,
+                error: error.message || String(error),
+                trace: []
+            });
+            return;
+        }
+    }
+
     // Validate first so we can give a clean error
-    const validation = validateWorkflow(workflowDef);
+    const validation = validateWorkflow(executionWorkflow);
     if (!validation.valid) {
         panel.webview.postMessage({
-            type: 'error',
+            type: previewActivityId ? 'previewComplete' : runUntilActivityId ? completionType : 'error',
+            activityId: previewActivityId || runUntilActivityId || undefined,
+            success: false,
+            error: `Validation failed: ${validation.error}`,
             message: `Validation failed: ${validation.error}`
         });
         return;
@@ -503,7 +723,13 @@ async function handleRun(panel, workflowDef, context) {
         second: String(now.getSeconds()).padStart(2, '0')
     };
 
-    const total = workflowDef.activities.length;
+    const total = executionWorkflow.activities.length;
+    const topLevelStopActivityId = runUntilActivityId &&
+        executionWorkflow.activities.some((activity, index) =>
+            (activity.id || `activity_${index + 1}`) === runUntilActivityId
+        )
+        ? runUntilActivityId
+        : undefined;
     let completed = 0;
     const trace = [];
 
@@ -512,10 +738,13 @@ async function handleRun(panel, workflowDef, context) {
     currentRunController = controller;
 
     try {
-        const result = await executeWorkflow(workflowDef, {
+        const parameterValues = parameters && typeof parameters === 'object' ? parameters : {};
+        const result = await executeWorkflow(executionWorkflow, {
             resolvePath,
-            initialVariables,
+            initialVariables: { ...initialVariables, ...parameterValues },
             signal: controller.signal,
+            previewRowLimit: previewActivityId ? 200 : 0,
+            stopAfterActivityId: topLevelStopActivityId,
             onStateChange(activityId, state, stats, error) {
                 trace.push({
                     activityId,
@@ -544,12 +773,25 @@ async function handleRun(panel, workflowDef, context) {
         });
 
         if (panel) {
+            const safeVariables = { ...(result.variables || {}) };
+            for (const parameter of workflowDef.parameters || []) {
+                if (parameter && parameter.sensitive && parameter.name) {
+                    delete safeVariables[parameter.name];
+                }
+            }
+            const target = runUntilActivityId
+                ? workflowDef.activities.find((activity, index) =>
+                    (activity.id || `activity_${index + 1}`) === runUntilActivityId
+                )
+                : null;
             // Send completion with variables and the run trace
             panel.webview.postMessage({
-                type: 'runComplete',
+                type: completionType,
+                activityId: previewActivityId || runUntilActivityId || undefined,
+                targetName: target && (target.displayName || target.type),
                 success: result.success,
                 error: result.error || null,
-                variables: result.variables || {},
+                variables: safeVariables,
                 trace
             });
 
@@ -559,7 +801,16 @@ async function handleRun(panel, workflowDef, context) {
                     type: 'runProgress',
                     pct: 100
                 });
-                vscode.window.showInformationMessage(`VizFlow: Workflow "${workflowDef.name || 'Untitled'}" completed successfully!`);
+                if (runUntilActivityId) {
+                    const target = workflowDef.activities.find((activity, index) =>
+                        (activity.id || `activity_${index + 1}`) === runUntilActivityId
+                    );
+                    vscode.window.showInformationMessage(
+                        `VizFlow: Workflow ran through "${target && (target.displayName || target.type) || runUntilActivityId}" successfully.`
+                    );
+                } else {
+                    vscode.window.showInformationMessage(`VizFlow: Workflow "${workflowDef.name || 'Untitled'}" completed successfully!`);
+                }
             } else if (controller.signal.aborted) {
                 // User-initiated stop / timeout — treat as cancellation, not an error
                 const reason = controller.signal.reason && controller.signal.reason.message
@@ -574,7 +825,8 @@ async function handleRun(panel, workflowDef, context) {
         console.error('[VizFlow] Workflow execution error:', error);
         if (panel) {
             panel.webview.postMessage({
-                type: 'runComplete',
+                type: completionType,
+                activityId: previewActivityId || runUntilActivityId || undefined,
                 success: false,
                 error: error.message || String(error),
                 variables: {},

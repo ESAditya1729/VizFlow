@@ -93,6 +93,14 @@ Most nodes allow one incoming `input` edge. `unionDatasets` accepts up to 16 inp
 | **Output** | Write data to files | `writeCsv`, `writeJson`, `writeExcel`, `writeXml`, `writeText`, `appendText`, `exportMultiple` |
 | **Control** | Branching, loops, variables, file/system tasks | `ifElse`, `forEach`, `forEachFile`, `setVariable`, `wait`, `multiTransform`, `callWorkflow`, `fileOperation`, `execPowerShell`, `failWorkflow` |
 
+### Check, preview, and reuse workflows
+
+- **Check** runs structural validation before execution and warns when an output file is likely to be overwritten or a connected workflow step has no input.
+- **Preview Data** on a top-level canvas node runs only its upstream dependency path and passes at most 200 rows per step to downstream activities. It displays the selected step's output. Previews are restricted to input, transformation, analytics, and RBQL activities; output, integration, database-query, and control-flow steps are not executed as part of a preview. Source activities may still need to read their source before the sample is capped.
+- **Run Until This Step** from any activity's context menu executes its upstream dependencies and the selected activity normally, then stops before later activities. For a step inside an `ifElse` branch or loop, the containing control activity is run with that branch/step sequence trimmed through the selected activity; other `ifElse` branches and later nested activities do not run. Selecting the control activity itself runs its normal branch/loop contents. Included steps can write files or affect connected systems, so review the pre-run check and confirm before continuing. This runs the full dataset rather than the preview's row-limited sample.
+- **Templates** provide starter workflows for CSV profiling, deduplication, and a data-quality gate. Use **Workflow Parameters** to define typed inputs; the Run form accepts string, number, boolean, array, and object values.
+- Saved parameter sets are local to the VS Code workspace. Parameters marked **Sensitive** are prompted for each run, excluded from saved sets, and cannot store workflow defaults. Use saved Data Source connections for credentials.
+
 ---
 
 ## 3. Activity Reference
@@ -263,7 +271,8 @@ Full dataset profiling: column types, nulls, distinct values, top values, histog
 #### `validateData` — Validate Data
 Check dataset rows against quality rules.
 - **rules** (required): JSON array of `{ "column", "check", "value" }` rules. Checks: `notNull`, `notEmpty`, `numeric`, `integer`, `email`, `pattern` (with `pattern` regex), `min` / `max` (numeric boundary), `in` (allowed list) and `unique` (flags all but the first occurrence). Optional `message` overrides the default error text.
-- **mode**: `annotate` (default) adds `__validation_status` (`valid`/`invalid`) and `__validation_errors` columns; `filterInvalid` removes failing rows instead.
+- **mode**: `annotate` (default) adds `__validation_status` (`valid`/`invalid`) and `__validation_errors` columns; `filterInvalid` removes failing rows; `failOnInvalid` stops the workflow when the invalid-row threshold is exceeded.
+- **maxInvalidRows**: Maximum invalid rows allowed in `failOnInvalid` mode (default: `0`). The failed step reports the invalid-row count.
 
 ---
 
@@ -679,11 +688,14 @@ In the workflow file:
   "name": "Clean Data",
   "parameters": [
     { "name": "inputFile", "label": "Input File", "type": "string", "required": true },
-    { "name": "outputDir", "label": "Output Directory", "type": "string", "defaultValue": "output/" }
+    { "name": "outputDir", "label": "Output Directory", "type": "string", "defaultValue": "output/" },
+    { "name": "apiToken", "label": "API Token", "type": "string", "required": true, "sensitive": true }
   ],
   "activities": [...]
 }
 ```
+
+Sensitive parameters must not include a `defaultValue`. Their values are requested for each interactive run and are omitted from saved parameter sets.
 
 ### Calling a Sub-Workflow
 

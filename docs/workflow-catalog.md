@@ -486,9 +486,10 @@ Runs data-quality rules (non-null, numeric, email, pattern, min/max, allowed val
 | Config field | Type | Required | Default | Description |
 |--------------|------|----------|---------|-------------|
 | `rules` | text | yes | — | JSON array of rule objects: {"column", "check", "value?", "pattern?", "message?"}. Checks: notNull, notEmpty, numeric, integer, email, pattern, min, max, in, unique. |
-| `mode` | select | no | "annotate" | "annotate" keeps every row and adds __validation_status / __validation_errors; "filterInvalid" removes failed rows (default: annotate) |
+| `mode` | select | no | "annotate" | "annotate" keeps every row and adds validation columns; "filterInvalid" removes failed rows; "failOnInvalid" stops the workflow when invalid rows exceed the allowed maximum. |
+| `maxInvalidRows` | number | no | 0 | Used with failOnInvalid. The workflow fails when invalid rows exceed this count. |
 
-**`mode` options:** `annotate`, `filterInvalid`
+**`mode` options:** `annotate`, `filterInvalid`, `failOnInvalid`
 
 ## Output
 

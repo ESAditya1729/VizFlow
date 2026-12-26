@@ -275,6 +275,7 @@ function buildJsonSchema(data) {
                     label: { type: 'string' },
                     type: { type: 'string', enum: ['string', 'number', 'boolean', 'array', 'object'], default: 'string' },
                     required: { type: 'boolean', default: false, description: 'Required parameters must resolve to a non-empty value.' },
+                    sensitive: { type: 'boolean', default: false, description: 'Sensitive values are prompted for each run and excluded from saved parameter sets and workflow defaults.' },
                     defaultValue: { description: 'Applied when the value is not provided; may contain {{variable}} placeholders; coerced to the declared type.' }
                 }
             },

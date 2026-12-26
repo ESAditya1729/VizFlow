@@ -1701,7 +1701,7 @@ body {
 
 .params-row {
   display: grid;
-  grid-template-columns: 1fr 1fr 100px 64px 1fr 28px;
+  grid-template-columns: 1fr 1fr 90px 64px 64px 1fr 28px;
   gap: 6px;
   align-items: center;
 }
@@ -1716,6 +1716,105 @@ body {
   color: var(--vscode-descriptionForeground, #9a9a9a);
   margin-top: 6px;
   line-height: 1.5;
+}
+
+.workflow-modal-intro {
+  color: var(--vscode-descriptionForeground, #9a9a9a);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.workflow-template-list,
+.workflow-issue-list,
+.run-parameter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workflow-template-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--vscode-panel-border, #454545);
+  border-radius: var(--radius-md, 8px);
+  background: var(--vscode-sideBar-background, #252526);
+}
+
+.workflow-template-title {
+  font-weight: 600;
+}
+
+.workflow-template-description,
+.workflow-issue-message,
+.run-parameter-hint {
+  color: var(--vscode-descriptionForeground, #9a9a9a);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.workflow-issue {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 9px;
+  border: 1px solid var(--vscode-panel-border, #454545);
+  border-radius: 6px;
+}
+
+.workflow-issue-severity {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.workflow-issue.error .workflow-issue-severity { color: var(--error, #f48771); }
+.workflow-issue.warning .workflow-issue-severity { color: var(--vscode-editorWarning-foreground, #cca700); }
+
+.parameter-set-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.run-parameter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.run-parameter-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.run-parameter-required {
+  color: var(--error, #f48771);
+  margin-left: 4px;
+}
+
+.workflow-sensitive-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground, #9a9a9a);
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .params-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .workflow-issue {
+    grid-template-columns: 56px minmax(0, 1fr);
+  }
+  .workflow-issue button {
+    grid-column: 2;
+  }
 }
 
 /* ============================================

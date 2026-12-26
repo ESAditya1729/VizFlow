@@ -8,6 +8,7 @@
 
 const { getActivity, getActivityExecutor } = require('./activityRegistryCore');
 const templateService = require('../../services/templateService');
+const Dataset = require('../dataset');
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 const DEFAULT_MAX_RETRIES = 0;
@@ -388,6 +389,15 @@ function validateWorkflow(workflowDef) {
             if (paramNames.has(p.name)) {
                 return { valid: false, error: `Duplicate workflow parameter name: "${p.name}"` };
             }
+            if (p.type !== undefined && !['string', 'number', 'boolean', 'array', 'object'].includes(p.type)) {
+                return { valid: false, error: `Workflow parameter "${p.name}" has unsupported type "${p.type}"` };
+            }
+            if (p.sensitive !== undefined && typeof p.sensitive !== 'boolean') {
+                return { valid: false, error: `Workflow parameter "${p.name}" must use a boolean "sensitive" flag` };
+            }
+            if (p.sensitive && p.defaultValue !== undefined && p.defaultValue !== null && p.defaultValue !== '') {
+                return { valid: false, error: `Sensitive workflow parameter "${p.name}" cannot store a default value` };
+            }
             paramNames.add(p.name);
         }
     }
@@ -486,6 +496,252 @@ function validateWorkflow(workflowDef) {
     }
 
     return validateEdges(workflowDef);
+}
+
+/**
+ * Create a side-effect-limited workflow containing only a selected activity
+ * and its upstream dependencies. Preview deliberately excludes output,
+ * integration, database-query, and control-flow activities.
+ *
+ * @param {Object} workflowDef
+ * @param {string} targetActivityId
+ * @param {number} [rowLimit]
+ * @returns {Object}
+ */
+function createPreviewWorkflow(workflowDef, targetActivityId, rowLimit = 200) {
+    if (!workflowDef || !Array.isArray(workflowDef.activities)) {
+        throw new Error('A valid workflow definition is required for preview.');
+    }
+
+    const activityId = (activity, index) => activity.id || `activity_${index + 1}`;
+    const targetIndex = workflowDef.activities.findIndex((activity, index) =>
+        activityId(activity, index) === targetActivityId
+    );
+    if (targetIndex < 0) {
+        throw new Error('Step previews are currently available for top-level activities only.');
+    }
+
+    const hasEdges = Array.isArray(workflowDef.edges) && workflowDef.edges.length > 0;
+    const included = new Set([targetActivityId]);
+    if (hasEdges) {
+        const parents = new Map();
+        for (const edge of workflowDef.edges) {
+            const sourceId = edge && edge.source && edge.source.nodeId;
+            const targetId = edge && edge.target && edge.target.nodeId;
+            if (!sourceId || !targetId) continue;
+            if (!parents.has(targetId)) parents.set(targetId, []);
+            parents.get(targetId).push(sourceId);
+        }
+
+        const pending = [targetActivityId];
+        while (pending.length > 0) {
+            const current = pending.pop();
+            for (const parent of parents.get(current) || []) {
+                if (!included.has(parent)) {
+                    included.add(parent);
+                    pending.push(parent);
+                }
+            }
+        }
+    } else {
+        for (let i = 0; i <= targetIndex; i++) {
+            included.add(activityId(workflowDef.activities[i], i));
+        }
+    }
+
+    const activities = workflowDef.activities
+        .filter((activity, index) => included.has(activityId(activity, index)))
+        .map((activity) => {
+            const copy = { ...activity, config: { ...(activity.config || {}) } };
+            const definition = getActivity(copy.type);
+            const category = definition && definition.category;
+            const safeInput = category === 'Input' && !['readSql', 'readMongo'].includes(copy.type);
+            const safeTransform = category === 'Transformation' || category === 'Analytics';
+            const safeQuery = copy.type === 'query';
+            if (!safeInput && !safeTransform && !safeQuery) {
+                throw new Error(
+                    `Cannot preview through "${copy.displayName || copy.type}" because it may have side effects. ` +
+                    'Run the workflow normally before previewing that step.'
+                );
+            }
+
+            const requirements = definition.configRequirements || [];
+            for (const limitField of ['limitRows', 'limit']) {
+                if (!requirements.some((requirement) => requirement.name === limitField)) continue;
+                const configured = Number(copy.config[limitField]);
+                copy.config[limitField] = Number.isFinite(configured) && configured > 0
+                    ? Math.min(configured, rowLimit)
+                    : rowLimit;
+            }
+            return copy;
+        });
+
+    const previewWorkflow = {
+        ...workflowDef,
+        activities,
+        edges: hasEdges
+            ? workflowDef.edges.filter((edge) =>
+                edge && edge.source && edge.target &&
+                included.has(edge.source.nodeId) && included.has(edge.target.nodeId)
+            )
+            : undefined
+    };
+    const validation = validateWorkflow(previewWorkflow);
+    if (!validation.valid) {
+        throw new Error(`Cannot preview this step: ${validation.error}`);
+    }
+    return previewWorkflow;
+}
+
+/**
+ * Create a workflow containing a selected top-level activity and its upstream
+ * dependencies. Activities execute normally, including any side effects.
+ *
+ * @param {Object} workflowDef
+ * @param {string} targetActivityId
+ * @returns {Object}
+ */
+function createWorkflowUntilStep(workflowDef, targetActivityId) {
+    if (!workflowDef || !Array.isArray(workflowDef.activities)) {
+        throw new Error('A valid workflow definition is required to run until a step.');
+    }
+
+    const activityId = (activity, index) => activity.id || `activity_${index + 1}`;
+    function findTarget(activities, topLevelOwnerId = null) {
+        for (let index = 0; index < activities.length; index++) {
+            const activity = activities[index];
+            if (activityId(activity, index) === targetActivityId) {
+                return { topLevelOwnerId: topLevelOwnerId || targetActivityId, topLevel: !topLevelOwnerId };
+            }
+            const config = activity.config || {};
+            for (const nestedSteps of [config.thenSteps, config.elseSteps, config.steps]) {
+                if (!Array.isArray(nestedSteps)) continue;
+                const nestedTarget = findTarget(nestedSteps, topLevelOwnerId || activityId(activity, index));
+                if (nestedTarget) return nestedTarget;
+            }
+        }
+        return null;
+    }
+
+    const target = findTarget(workflowDef.activities);
+    if (!target) {
+        throw new Error('The selected activity could not be found in the workflow.');
+    }
+
+    function cloneActivity(activity) {
+        return { ...activity, config: { ...(activity.config || {}) } };
+    }
+
+    function trimSteps(activities) {
+        const steps = [];
+        for (let index = 0; index < activities.length; index++) {
+            const activity = activities[index];
+            if (activityId(activity, index) === targetActivityId) {
+                steps.push(cloneActivity(activity));
+                return { steps, found: true };
+            }
+
+            const config = activity.config || {};
+            let nestedResult = null;
+            let nestedField = null;
+            for (const field of ['thenSteps', 'elseSteps', 'steps']) {
+                if (!Array.isArray(config[field])) continue;
+                const result = trimSteps(config[field]);
+                if (result.found) {
+                    nestedResult = result;
+                    nestedField = field;
+                    break;
+                }
+            }
+
+            if (!nestedResult) {
+                steps.push(activity);
+                continue;
+            }
+
+            const copy = cloneActivity(activity);
+            copy.config[nestedField] = nestedResult.steps;
+            if (activity.type === 'ifElse' && nestedField === 'thenSteps') {
+                copy.config.elseSteps = [];
+            } else if (activity.type === 'ifElse' && nestedField === 'elseSteps') {
+                copy.config.thenSteps = [];
+            }
+            steps.push(copy);
+            return { steps, found: true };
+        }
+        return { steps, found: false };
+    }
+
+    const hasEdges = Array.isArray(workflowDef.edges) && workflowDef.edges.length > 0;
+    const topLevelIds = new Set(workflowDef.activities.map(activityId));
+    const included = new Set([target.topLevelOwnerId]);
+    if (hasEdges) {
+        const parents = new Map();
+        for (const edge of workflowDef.edges) {
+            const sourceId = edge && edge.source && edge.source.nodeId;
+            const targetId = edge && edge.target && edge.target.nodeId;
+            if (!topLevelIds.has(sourceId) || !topLevelIds.has(targetId)) continue;
+            if (!parents.has(targetId)) parents.set(targetId, []);
+            parents.get(targetId).push(sourceId);
+        }
+
+        const pending = [target.topLevelOwnerId];
+        while (pending.length > 0) {
+            const current = pending.pop();
+            for (const parent of parents.get(current) || []) {
+                if (!included.has(parent)) {
+                    included.add(parent);
+                    pending.push(parent);
+                }
+            }
+        }
+    } else {
+        const targetIndex = workflowDef.activities.findIndex((activity, index) =>
+            activityId(activity, index) === target.topLevelOwnerId
+        );
+        for (let i = 0; i <= targetIndex; i++) {
+            included.add(activityId(workflowDef.activities[i], i));
+        }
+    }
+
+    const includedActivities = workflowDef.activities
+        .filter((activity, index) => included.has(activityId(activity, index)))
+        .map((activity, index) => {
+            if (target.topLevel || activityId(activity, index) !== target.topLevelOwnerId) return activity;
+            const trimmed = trimSteps([activity]);
+            if (!trimmed.found) {
+                throw new Error(`Could not limit nested execution to "${targetActivityId}".`);
+            }
+            return trimmed.steps[0];
+        });
+    const includedIds = new Set();
+    function collectIncludedIds(activities) {
+        for (let index = 0; index < activities.length; index++) {
+            const activity = activities[index];
+            includedIds.add(activityId(activity, index));
+            const config = activity.config || {};
+            for (const nestedSteps of [config.thenSteps, config.elseSteps, config.steps]) {
+                if (Array.isArray(nestedSteps)) collectIncludedIds(nestedSteps);
+            }
+        }
+    }
+    collectIncludedIds(includedActivities);
+
+    const runUntilWorkflow = {
+        ...workflowDef,
+        activities: includedActivities,
+        edges: hasEdges
+            ? workflowDef.edges.filter((edge) =>
+                edge && edge.source && edge.target &&
+                includedIds.has(edge.source.nodeId) && includedIds.has(edge.target.nodeId)
+            )
+            : undefined
+    };
+    const validation = validateWorkflow(runUntilWorkflow);
+    if (!validation.valid) {
+        throw new Error(`Cannot run until this step: ${validation.error}`);
+    }
+    return runUntilWorkflow;
 }
 
 /**
@@ -647,6 +903,7 @@ async function executeSteps(steps, context, inputDataset, results, engineOptions
  * @param {number} options.timeoutMs - Timeout per activity in milliseconds
  * @param {boolean} options.stopOnError - Stop execution on first error (default: true)
  * @param {AbortSignal} [options.signal] - Abort signal to cancel the run
+ * @param {string} [options.stopAfterActivityId] - Stop immediately after this activity
  * @param {number} [options.workflowTimeoutMs] - Overall workflow timeout in ms (0 = none)
  * @param {Array<string>} [options.workflowStack] - Stack of sub-workflow paths (cycle guard for callWorkflow)
  * @returns {Promise<{ success: boolean, results?: Object, error?: string, variables?: Object }>}
@@ -660,8 +917,13 @@ async function executeWorkflow(workflowDef, options = {}) {
         timeoutMs = DEFAULT_TIMEOUT_MS,
         stopOnError = true,
         signal = null,
-        workflowTimeoutMs = 0
+        stopAfterActivityId = null,
+        workflowTimeoutMs = 0,
+        previewRowLimit = 0
     } = options;
+    const boundedPreviewRows = Number.isInteger(previewRowLimit) && previewRowLimit > 0
+        ? previewRowLimit
+        : 0;
     
     const results = {};
     const startTime = Date.now();
@@ -704,6 +966,20 @@ async function executeWorkflow(workflowDef, options = {}) {
             results: {},
             variables: context.variables 
         };
+    }
+
+    if (stopAfterActivityId) {
+        const targetExists = workflowDef.activities.some((activity, index) =>
+            (activity.id || `activity_${index + 1}`) === stopAfterActivityId
+        );
+        if (!targetExists) {
+            return {
+                success: false,
+                error: `Cannot stop after unknown activity "${stopAfterActivityId}"`,
+                results: {},
+                variables: context.variables
+            };
+        }
     }
 
     // Resolve workflow-level parameters (defaults, required checks, coercion)
@@ -866,6 +1142,7 @@ async function executeWorkflow(workflowDef, options = {}) {
             if (onStateChange) {
                 onStateChange(activityId, 'Skipped', {}, `Skipped because upstream activity "${blockedBy.sourceId}" did not complete`);
             }
+            if (activityId === stopAfterActivityId) break;
             continue;
         }
 
@@ -904,7 +1181,10 @@ async function executeWorkflow(workflowDef, options = {}) {
                 failedActivities.push(activityId);
                 blockedIds.add(activityId);
                 if (onStateChange) {
-                    onStateChange(activityId, 'Failed', { executionTime }, result.error);
+                    onStateChange(activityId, 'Failed', {
+                        ...context.getActivityStats(),
+                        executionTime
+                    }, result.error);
                 }
 
                 // If execution was cancelled/timed out mid-activity, stop cleanly
@@ -931,14 +1211,28 @@ async function executeWorkflow(workflowDef, options = {}) {
                 }
                 
                 // Continue despite error if stopOnError is false
+                if (activityId === stopAfterActivityId) break;
                 continue;
             }
 
             // Store the output dataset for this activity (used by downstream children)
-            datasetResults.set(activityId, result.dataset);
+            let outputDataset = result.dataset;
+            if (
+                boundedPreviewRows > 0 &&
+                outputDataset &&
+                Array.isArray(outputDataset.rows) &&
+                outputDataset.rows.length > boundedPreviewRows
+            ) {
+                outputDataset = new Dataset(
+                    outputDataset.rows.slice(0, boundedPreviewRows),
+                    outputDataset.getColumns()
+                );
+            }
+
+            datasetResults.set(activityId, outputDataset);
             results[activityId] = {
                 success: true,
-                dataset: result.dataset,
+                dataset: outputDataset,
                 executionTime,
                 timestamp: new Date().toISOString()
             };
@@ -951,17 +1245,19 @@ async function executeWorkflow(workflowDef, options = {}) {
                 ignoredErrors.push({ id: activityId, error: result.ignoredError });
             }
             // Include a preview of the dataset for the webview data preview feature
-            if (result.dataset && typeof result.dataset.getRowCount === 'function') {
-                const previewRows = Math.min(50, result.dataset.getRowCount());
+            if (outputDataset && typeof outputDataset.getRowCount === 'function') {
+                const previewRows = Math.min(50, outputDataset.getRowCount());
                 stats.preview = {
-                    columns: result.dataset.getColumns(),
-                    rowCount: result.dataset.getRowCount(),
-                    rows: result.dataset.rows.slice(0, previewRows)
+                    columns: outputDataset.getColumns(),
+                    rowCount: outputDataset.getRowCount(),
+                    rows: outputDataset.rows.slice(0, previewRows),
+                    ...(boundedPreviewRows > 0 ? { sampleLimit: boundedPreviewRows } : {})
                 };
             }
             if (onStateChange) {
                 onStateChange(activityId, 'Completed', stats, null);
             }
+            if (activityId === stopAfterActivityId) break;
 
         } catch (error) {
             const errorMsg = error.message || String(error);
@@ -981,6 +1277,7 @@ async function executeWorkflow(workflowDef, options = {}) {
                     variables: context.variables
                 };
             }
+            if (activityId === stopAfterActivityId) break;
         }
     }
 
@@ -1004,6 +1301,8 @@ async function executeWorkflow(workflowDef, options = {}) {
 
 module.exports = {
     validateWorkflow,
+    createPreviewWorkflow,
+    createWorkflowUntilStep,
     executeActivity,
     executeSteps,
     executeWorkflow

@@ -94,6 +94,11 @@
           "default": false,
           "description": "Required parameters must resolve to a non-empty value."
         },
+        "sensitive": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sensitive values are prompted for each run and excluded from saved parameter sets and workflow defaults."
+        },
         "defaultValue": {
           "description": "Applied when the value is not provided; may contain {{variable}} placeholders; coerced to the declared type."
         }
@@ -2378,12 +2383,17 @@
               "type": "string"
             },
             "mode": {
-              "description": "\"annotate\" keeps every row and adds __validation_status / __validation_errors; \"filterInvalid\" removes failed rows (default: annotate)",
+              "description": "\"annotate\" keeps every row and adds validation columns; \"filterInvalid\" removes failed rows; \"failOnInvalid\" stops the workflow when invalid rows exceed the allowed maximum.",
               "type": "string",
               "enum": [
                 "annotate",
-                "filterInvalid"
+                "filterInvalid",
+                "failOnInvalid"
               ]
+            },
+            "maxInvalidRows": {
+              "description": "Used with failOnInvalid. The workflow fails when invalid rows exceed this count.",
+              "type": "number"
             }
           },
           "required": [

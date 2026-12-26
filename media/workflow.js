@@ -18,6 +18,7 @@
   const DEFAULT_WORKFLOW_NAME = 'My Workflow';
   const MAX_LOG_ENTRIES = 500;
   const PROGRESS_ANIMATION_DURATION = 300;
+  const PREVIEW_ROW_LIMIT = 200;
 
   // XML activities are built and functional under the hood, but the visual
   // mapper UX needs more polish before release — hidden behind this flag
@@ -65,8 +66,14 @@
   let currentActivityFilter = null;
   let logLevelFilter = 'all';
   let isLogCollapsed = false;
-  /** @type {Array<{name:string, label:string, type:string, required:boolean, defaultValue:string}>} */
+  /** @type {Array<{name:string, label:string, type:string, required:boolean, defaultValue:string, sensitive:boolean}>} */
   let workflowParameters = [];
+  let workflowTemplates = [];
+  let preflightRunRequested = false;
+  let pendingPreflightWorkflow = null;
+  let pendingRunUntilActivityId = null;
+  let runParameterModal = null;
+  let currentParameterSets = [];
 
   /** Map of dynamic-option requestId → populate(options) callbacks */
   const dynamicRequests = new Map();
@@ -100,6 +107,9 @@
   const runTimer = $('runTimer');
 
   const btnRun = $('btnRun');
+  const btnCheck = $('btnCheck');
+  const btnTemplates = $('btnTemplates');
+  const btnEmptyTemplates = $('btnEmptyTemplates');
   const btnStop = $('btnStop');
   const btnNew = $('btnNew');
   const btnOpen = $('btnOpen');
@@ -434,7 +444,11 @@
       name: workflowName.value.trim() || DEFAULT_WORKFLOW_NAME,
       version: '1.0.0',
       createdAt: new Date().toISOString(),
-      parameters: workflowParameters.length ? workflowParameters.map(p => ({ ...p })) : undefined,
+      parameters: workflowParameters.length ? workflowParameters.map(p => {
+        const parameter = { ...p };
+        if (parameter.sensitive) delete parameter.defaultValue;
+        return parameter;
+      }) : undefined,
       activities: topLevelSteps,
       edges: edges.length > 0 ? edges : undefined,
       layout: dagNodes.size > 0 ? layout : undefined
@@ -1650,8 +1664,8 @@
     nodeContextMenuTarget = nodeId;
     const menu = nodeContextMenu;
     menu.style.display = 'block';
-    menu.style.left = Math.min(e.clientX, window.innerWidth - 180) + 'px';
-    menu.style.top = Math.min(e.clientY, window.innerHeight - 160) + 'px';
+    menu.style.left = Math.min(e.clientX, window.innerWidth - 220) + 'px';
+    menu.style.top = Math.min(e.clientY, window.innerHeight - 190) + 'px';
     e.preventDefault();
     e.stopPropagation();
   }
@@ -1684,11 +1698,10 @@
         break;
       }
       case 'previewData':
-        if (node.preview) {
-          showDataPreview(node);
-        } else {
-          showNotification('No data preview available. Run the workflow first.', 'info', 2000);
-        }
+        requestStepPreview(targetId);
+        break;
+      case 'runUntilStep':
+        requestRunUntilStep(targetId);
         break;
       case 'renameNode': {
         openConfigPanel(targetId);
@@ -1842,43 +1855,291 @@
     }
   }
 
-  btnRun.addEventListener('click', () => {
+  function focusWorkflowNode(activityId) {
+    if (!activityId) return;
+    const node = dagNodes.get(activityId);
+    if (!node) return;
+    dagSelectedNodes.clear();
+    dagSelectedNodes.add(activityId);
+    dagUpdateSelectionVisuals();
+    openConfigPanel(activityId);
+  }
+
+  function showPreflightReport(issues, allowRun, onRun, options = {}) {
+    const overlay = document.createElement('div');
+    overlay.className = 'params-modal-overlay';
+    overlay.style.zIndex = '2000';
+    const modal = document.createElement('div');
+    modal.className = 'params-modal';
+    modal.innerHTML =
+      '<div class="params-modal-header"></div>' +
+      '<div class="params-modal-body"></div>' +
+      '<div class="params-modal-footer"></div>';
+    modal.querySelector('.params-modal-header').textContent = options.title || 'Workflow Check';
+    const body = modal.querySelector('.params-modal-body');
+    const footer = modal.querySelector('.params-modal-footer');
+
+    if (options.description) {
+      const description = document.createElement('div');
+      description.className = 'workflow-modal-intro';
+      description.textContent = options.description;
+      body.appendChild(description);
+    }
+
+    if (!issues.length) {
+      const clean = document.createElement('div');
+      clean.className = 'workflow-modal-intro';
+      clean.textContent = 'No validation errors or overwrite warnings were found.';
+      body.appendChild(clean);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'workflow-issue-list';
+      for (const issue of issues) {
+        const row = document.createElement('div');
+        row.className = `workflow-issue ${issue.severity === 'error' ? 'error' : 'warning'}`;
+        const severity = document.createElement('span');
+        severity.className = 'workflow-issue-severity';
+        severity.textContent = issue.severity;
+        const message = document.createElement('span');
+        message.className = 'workflow-issue-message';
+        message.textContent = issue.message;
+        row.appendChild(severity);
+        row.appendChild(message);
+        if (issue.activityId) {
+          const jump = document.createElement('button');
+          jump.className = 'btn-secondary';
+          jump.type = 'button';
+          jump.textContent = 'Open step';
+          jump.addEventListener('click', () => {
+            overlay.remove();
+            focusWorkflowNode(issue.activityId);
+          });
+          row.appendChild(jump);
+        }
+        list.appendChild(row);
+      }
+      body.appendChild(list);
+    }
+
+    const close = document.createElement('button');
+    close.className = 'btn-secondary';
+    close.type = 'button';
+    close.textContent = issues.length ? 'Close' : 'Done';
+    close.addEventListener('click', () => overlay.remove());
+    footer.appendChild(close);
+
+    const hasErrors = issues.some(issue => issue.severity === 'error');
+    if (allowRun && !hasErrors) {
+      const run = document.createElement('button');
+      run.className = 'btn-primary';
+      run.type = 'button';
+      run.textContent = options.runLabel
+        ? `${options.runLabel}${issues.length ? ' Anyway' : ''}`
+        : issues.length ? 'Run Anyway' : 'Run Workflow';
+      run.addEventListener('click', () => {
+        overlay.remove();
+        onRun();
+      });
+      footer.appendChild(run);
+    }
+
+    overlay.appendChild(modal);
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  }
+
+  function requestPreflight(forRun, runUntilActivityId = null) {
     if (steps.length === 0) {
       logLine('No steps to run.', 'warn');
-      showNotification('No steps to run', 'warning', 2000);
+      showPreflightReport([{ severity: 'error', message: 'Add at least one activity before checking or running the workflow.' }], false);
       return;
     }
-    // Validate the live canvas (includes ifElse branch nodes that are not in `steps`)
-    const canvasSteps = Array.from(dagNodes.values());
 
-    // Seed any empty connection fields from the first available option so
-    // validation never reports a missing connection when connections exist.
+    const canvasSteps = Array.from(dagNodes.values());
     autoFillConnections(canvasSteps);
 
-    const graphIssues = dagValidateGraph();
-    for (const issue of graphIssues.warnings) logLine(`⚠ ${issue}`, 'warn');
-    if (graphIssues.errors.length > 0) {
-      for (const issue of graphIssues.errors) logLine(issue, 'error');
-      showNotification(graphIssues.errors[0], 'error', 4000);
-      return;
+    if (!runUntilActivityId) {
+      const graphIssues = dagValidateGraph();
+      if (graphIssues.errors.length > 0) {
+        showPreflightReport(graphIssues.errors.map(message => ({ severity: 'error', message })), false);
+        return;
+      }
+
+      const invalid = firstInvalidStep(canvasSteps);
+      if (invalid) {
+        const msg = `Missing required field "${invalid.label}" in step "${invalid.step.id}"`;
+        logLine(msg, 'error');
+        renderCanvas();
+        highlightInvalidField(invalid.step, invalid.field);
+        return;
+      }
     }
 
-    const invalid = firstInvalidStep(canvasSteps);
-    if (invalid) {
-      const msg = `Missing required field "${invalid.label}" in step "${invalid.step.id}"`;
-      logLine(msg, 'error');
-      showNotification(msg, 'warning', 3000);
-      renderCanvas();
-      highlightInvalidField(invalid.step, invalid.field);
-      return;
-    }
+    pendingPreflightWorkflow = buildWorkflowDef();
+    preflightRunRequested = !!forRun;
+    pendingRunUntilActivityId = runUntilActivityId;
+    vscode.postMessage({
+      type: 'preflight',
+      workflow: pendingPreflightWorkflow,
+      runUntilActivityId
+    });
+  }
+
+  function startWorkflowExecution(workflow, parameters, previewActivityId, runUntilActivityId) {
+    const canvasSteps = Array.from(dagNodes.values());
     canvasSteps.forEach(s => { s.status = 'Pending'; s.stats = {}; s.error = null; s.preview = null; });
-    steps.forEach(s => { s.status = 'Pending'; s.stats = {}; s.error = null; });
+    steps.forEach(s => { s.status = 'Pending'; s.stats = {}; s.error = null; s.preview = null; });
     renderCanvas();
     setRunning(true);
-    logLine('─── Running workflow ───', 'info');
-    vscode.postMessage({ type: 'run', workflow: buildWorkflowDef() });
+    if (previewActivityId) {
+      logLine(`Step preview is limited to ${PREVIEW_ROW_LIMIT} rows per step.`, 'info');
+      logLine(`─── Previewing through ${previewActivityId} ───`, 'info');
+      vscode.postMessage({
+        type: 'previewStep',
+        workflow,
+        activityId: previewActivityId,
+        parameters
+      });
+    } else if (runUntilActivityId) {
+      const target = dagNodes.get(runUntilActivityId);
+      const targetName = target && (target.displayName || target.type) || runUntilActivityId;
+      logLine(`─── Running workflow through ${targetName} ───`, 'info');
+      vscode.postMessage({
+        type: 'runUntilStep',
+        workflow,
+        activityId: runUntilActivityId,
+        parameters
+      });
+    } else {
+      logLine('─── Running workflow ───', 'info');
+      vscode.postMessage({ type: 'run', workflow, parameters });
+    }
+  }
+
+  function continueAfterPreflight() {
+    const workflow = pendingPreflightWorkflow;
+    const runUntilActivityId = pendingRunUntilActivityId;
+    pendingPreflightWorkflow = null;
+    pendingRunUntilActivityId = null;
+    if (!workflow) return;
+    if (Array.isArray(workflow.parameters) && workflow.parameters.length > 0) {
+      openRunParametersModal(workflow, null, runUntilActivityId);
+      return;
+    }
+    startWorkflowExecution(workflow, {}, null, runUntilActivityId);
+  }
+
+  btnCheck.addEventListener('click', () => {
+    logLine('Checking workflow…', 'info');
+    requestPreflight(false);
   });
+  btnRun.addEventListener('click', () => requestPreflight(true));
+
+  function openTemplatesModal() {
+    const overlay = document.createElement('div');
+    overlay.className = 'params-modal-overlay';
+    overlay.style.zIndex = '2000';
+    const modal = document.createElement('div');
+    modal.className = 'params-modal';
+    modal.innerHTML =
+      '<div class="params-modal-header">✨ Workflow Templates</div>' +
+      '<div class="params-modal-body"><div class="workflow-modal-intro">Start with a working pipeline, then customize its steps and parameters.</div><div class="workflow-template-list"></div></div>' +
+      '<div class="params-modal-footer"></div>';
+    const list = modal.querySelector('.workflow-template-list');
+
+    for (const template of workflowTemplates) {
+      const card = document.createElement('div');
+      card.className = 'workflow-template-card';
+      const title = document.createElement('div');
+      title.className = 'workflow-template-title';
+      title.textContent = template.name;
+      const description = document.createElement('div');
+      description.className = 'workflow-template-description';
+      description.textContent = template.description;
+      const useButton = document.createElement('button');
+      useButton.className = 'btn-primary';
+      useButton.type = 'button';
+      useButton.textContent = 'Use template';
+      useButton.addEventListener('click', () => {
+        const applyTemplate = () => {
+          loadWorkflowDef(template.workflow);
+          currentFile = null;
+          updateFileInfo();
+          overlay.remove();
+          showNotification(`Loaded template: ${template.name}`, 'success', 2000);
+        };
+        if (dagNodes.size > 0) {
+          webviewConfirm('Replace the current canvas with this template?', applyTemplate, 'Replace');
+        } else {
+          applyTemplate();
+        }
+      });
+      card.appendChild(title);
+      card.appendChild(description);
+      card.appendChild(useButton);
+      list.appendChild(card);
+    }
+    const close = document.createElement('button');
+    close.className = 'btn-secondary';
+    close.type = 'button';
+    close.textContent = 'Close';
+    close.addEventListener('click', () => overlay.remove());
+    modal.querySelector('.params-modal-footer').appendChild(close);
+    overlay.appendChild(modal);
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  }
+
+  btnTemplates.addEventListener('click', openTemplatesModal);
+  btnEmptyTemplates.addEventListener('click', openTemplatesModal);
+
+  function requestStepPreview(activityId) {
+    if (!activityId || running) return;
+    const workflow = buildWorkflowDef();
+    if (Array.isArray(workflow.parameters) && workflow.parameters.length > 0) {
+      openRunParametersModal(workflow, activityId);
+    } else {
+      startWorkflowExecution(workflow, {}, activityId);
+    }
+  }
+
+  function requestRunUntilStep(activityId) {
+    if (!activityId || running) return;
+    const target = dagNodes.get(activityId);
+    const targetName = target && (target.displayName || target.type) || activityId;
+    requestPreflight(true, activityId);
+    logLine(`Checking workflow path through "${targetName}"…`, 'info');
+  }
+
+  function handlePreflightResult(issues) {
+    const shouldRun = preflightRunRequested;
+    const runUntilActivityId = pendingRunUntilActivityId;
+    preflightRunRequested = false;
+    const hasErrors = issues.some(issue => issue.severity === 'error');
+    const hasWarnings = issues.some(issue => issue.severity === 'warning');
+    if (shouldRun && !runUntilActivityId && !hasErrors && !hasWarnings) {
+      continueAfterPreflight();
+      return;
+    }
+    const target = runUntilActivityId && dagNodes.get(runUntilActivityId);
+    const targetName = target && (target.displayName || target.type) || runUntilActivityId;
+    showPreflightReport(
+      issues,
+      shouldRun && !hasErrors,
+      continueAfterPreflight,
+      runUntilActivityId
+        ? {
+          title: `Run Until Step — ${targetName}`,
+          description: 'This runs the selected step and its upstream dependencies normally. Included steps may write files or affect connected systems; downstream steps will not run.',
+          runLabel: 'Run Until Step'
+        }
+        : {}
+    );
+  }
 
   btnStop.addEventListener('click', () => {
     logLine('Stop requested — current step will complete.', 'warn');
@@ -1896,6 +2157,7 @@
       dagSelectedNodes.clear();
       dagSelectedEdge = null;
       stepCounter = 1;
+      workflowParameters = [];
       currentFile = null;
       workflowName.value = DEFAULT_WORKFLOW_NAME;
       updateFileInfo();
@@ -2017,6 +2279,7 @@
 
       case 'init':
         activities = msg.activities || [];
+        workflowTemplates = msg.templates || [];
         buildPalette(activities);
         if (msg.workflow) {
           loadWorkflowDef(msg.workflow);
@@ -2027,6 +2290,24 @@
           renderCanvas();
           logLine('Ready — build your workflow!', 'info');
         }
+        break;
+
+      case 'preflightResult':
+        handlePreflightResult(msg.issues || []);
+        break;
+
+      case 'parameterSets':
+      case 'parameterSetSaved':
+      case 'parameterSetDeleted':
+        currentParameterSets = msg.sets || [];
+        if (runParameterModal) renderParameterSetControls();
+        if (msg.type === 'parameterSetSaved') {
+          showNotification('Parameter set saved locally.', 'success', 1800);
+        }
+        break;
+
+      case 'parameterSetError':
+        showNotification(msg.message || 'Unable to save parameter set.', 'error', 3500);
         break;
 
       case 'activityState': {
@@ -2062,12 +2343,17 @@
         if (msg.stats && msg.stats.preview && Number.isFinite(msg.stats.preview.rowCount)) {
           details.push(`${msg.stats.preview.rowCount} rows`);
         }
+        if (msg.stats && Number.isFinite(msg.stats.rowsInvalid)) {
+          details.push(`${msg.stats.rowsInvalid} invalid rows`);
+        }
         const stateMessage = msg.state === 'Failed' && msg.error ? `Failed: ${msg.error}` : msg.state;
         logLine(stateMessage, level, details.join(' · '));
         break;
       }
 
       case 'runComplete':
+      case 'runUntilComplete': {
+        const ranUntilStep = msg.type === 'runUntilComplete';
         setRunning(false);
         progressFill.style.width = '100%';
         progressText.textContent = '100%';
@@ -2122,11 +2408,18 @@
           }
         }
         
-        logLine(msg.success ? '─── ✅ Completed ───' : `─── ❌ Failed: ${msg.error} ───`,
+        const successLabel = ranUntilStep ? '─── ✅ Run through step completed ───' : '─── ✅ Completed ───';
+        logLine(msg.success ? successLabel : `─── ❌ Failed: ${msg.error} ───`,
                 msg.success ? 'success' : 'error');
         
         if (msg.success) {
-          showNotification('Workflow completed successfully!', 'success', 2500);
+          showNotification(
+            ranUntilStep
+              ? `Workflow ran through "${msg.targetName || msg.activityId}" successfully.`
+              : 'Workflow completed successfully!',
+            'success',
+            2500
+          );
         } else {
           showNotification(`Workflow failed: ${msg.error}`, 'error', 4000);
 
@@ -2146,11 +2439,28 @@
           }
         }
         break;
+      }
 
       case 'runProgress':
         progressFill.style.width = (msg.pct || 0) + '%';
         progressText.textContent = (msg.pct || 0) + '%';
         break;
+
+      case 'previewComplete': {
+        setRunning(false);
+        progressFill.style.width = '0%';
+        progressText.textContent = '0%';
+        const node = dagNodes.get(msg.activityId);
+        if (msg.success && node && node.preview) {
+          logLine(`Preview ready for ${node.displayName || node.type}.`, 'success');
+          showDataPreview(node);
+        } else {
+          const error = msg.error || msg.message || 'Step preview failed.';
+          logLine(`Preview failed: ${error}`, 'error');
+          showNotification(`Preview failed: ${error}`, 'error', 4000);
+        }
+        break;
+      }
 
       case 'saved':
         currentFile = msg.filePath;
@@ -2293,6 +2603,22 @@
         const defInp = input('Default', p.defaultValue !== undefined && p.defaultValue !== null ? String(p.defaultValue) : '', v => { p.defaultValue = v; });
         defInp.placeholder = 'Default ({{var}} ok)';
 
+        const sensitiveLabel = document.createElement('label');
+        sensitiveLabel.className = 'workflow-sensitive-label';
+        const sensitiveChk = document.createElement('input');
+        sensitiveChk.type = 'checkbox';
+        sensitiveChk.checked = !!p.sensitive;
+        sensitiveChk.title = 'Sensitive values are never stored in parameter sets or workflow defaults';
+        sensitiveChk.addEventListener('change', () => {
+          p.sensitive = sensitiveChk.checked;
+          if (p.sensitive) {
+            p.defaultValue = '';
+            defInp.value = '';
+          }
+        });
+        sensitiveLabel.appendChild(sensitiveChk);
+        sensitiveLabel.appendChild(document.createTextNode('Sensitive'));
+
         const del = document.createElement('button');
         del.className = 'btn-icon btn-remove-action';
         del.textContent = '−';
@@ -2301,7 +2627,7 @@
         del.addEventListener('click', () => { workflowParameters.splice(idx, 1); rebuild(); });
 
         row.appendChild(nameInp); row.appendChild(labelInp); row.appendChild(typeSel);
-        row.appendChild(reqChk); row.appendChild(defInp); row.appendChild(del);
+        row.appendChild(reqChk); row.appendChild(sensitiveLabel); row.appendChild(defInp); row.appendChild(del);
         body.appendChild(row);
       });
 
@@ -2309,7 +2635,7 @@
       addBtn.className = 'btn-add-action';
       addBtn.textContent = '+ Add Parameter';
       addBtn.addEventListener('click', () => {
-        workflowParameters.push({ name: '', label: '', type: 'string', required: false, defaultValue: '' });
+        workflowParameters.push({ name: '', label: '', type: 'string', required: false, defaultValue: '', sensitive: false });
         rebuild();
       });
       body.appendChild(addBtn);
@@ -2361,6 +2687,289 @@
     }
   }
 
+  function getWorkflowParameterIdentity(workflow) {
+    return currentFile || `unsaved:${workflow.name || workflowName.value || DEFAULT_WORKFLOW_NAME}`;
+  }
+
+  function renderParameterSetControls() {
+    if (!runParameterModal) return;
+    const select = runParameterModal.presetSelect;
+    const deleteButton = runParameterModal.deleteButton;
+    select.innerHTML = '';
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = currentParameterSets.length ? 'Load saved parameter set…' : 'No saved parameter sets';
+    select.appendChild(empty);
+    for (const set of currentParameterSets) {
+      const option = document.createElement('option');
+      option.value = set.name;
+      option.textContent = set.name;
+      select.appendChild(option);
+    }
+    deleteButton.disabled = currentParameterSets.length === 0;
+  }
+
+  function readRunParameterValues(showErrors) {
+    if (!runParameterModal) return null;
+    const values = {};
+    for (const parameter of runParameterModal.parameters) {
+      const control = runParameterModal.inputs.get(parameter.name);
+      if (!control) continue;
+      const raw = control.value;
+      if (raw === '') {
+        if (parameter.required && showErrors) {
+          control.focus();
+          throw new Error(`"${parameter.label || parameter.name}" is required.`);
+        }
+        continue;
+      }
+
+      switch (parameter.type || 'string') {
+        case 'number': {
+          const value = Number(raw);
+          if (!Number.isFinite(value)) throw new Error(`"${parameter.label || parameter.name}" must be a valid number.`);
+          values[parameter.name] = value;
+          break;
+        }
+        case 'boolean':
+          values[parameter.name] = raw === 'true';
+          break;
+        case 'array':
+        case 'object': {
+          let value;
+          try {
+            value = JSON.parse(raw);
+          } catch {
+            throw new Error(`"${parameter.label || parameter.name}" must contain valid JSON.`);
+          }
+          const validType = parameter.type === 'array'
+            ? Array.isArray(value)
+            : value !== null && typeof value === 'object' && !Array.isArray(value);
+          if (!validType) {
+            throw new Error(`"${parameter.label || parameter.name}" must be a JSON ${parameter.type}.`);
+          }
+          values[parameter.name] = value;
+          break;
+        }
+        default:
+          values[parameter.name] = raw;
+      }
+    }
+    return values;
+  }
+
+  function openRunParametersModal(workflow, previewActivityId, runUntilActivityId) {
+    if (runParameterModal) runParameterModal.overlay.remove();
+    const parameters = (workflow.parameters || []).filter(p => p && p.name);
+    if (parameters.length === 0) {
+      startWorkflowExecution(workflow, {}, previewActivityId || null, runUntilActivityId || null);
+      return;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'params-modal-overlay';
+    overlay.style.zIndex = '2000';
+    const modal = document.createElement('div');
+    modal.className = 'params-modal';
+    const header = document.createElement('div');
+    header.className = 'params-modal-header';
+    const target = runUntilActivityId && dagNodes.get(runUntilActivityId);
+    const targetName = target && (target.displayName || target.type) || runUntilActivityId;
+    header.textContent = previewActivityId
+      ? 'Preview Step — Parameters'
+      : runUntilActivityId ? `Run Until ${targetName} — Parameters` : 'Run Workflow — Parameters';
+
+    const body = document.createElement('div');
+    body.className = 'params-modal-body';
+    const hint = document.createElement('div');
+    hint.className = 'workflow-modal-intro';
+    hint.textContent = 'Enter values for this run. Saved parameter sets are local to this workspace; sensitive values are never included.';
+    body.appendChild(hint);
+
+    const setControls = document.createElement('div');
+    setControls.className = 'parameter-set-controls';
+    const presetSelect = document.createElement('select');
+    presetSelect.className = 'config-select';
+    presetSelect.setAttribute('aria-label', 'Saved parameter sets');
+    const deleteButton = document.createElement('button');
+    deleteButton.className = 'btn-secondary';
+    deleteButton.type = 'button';
+    deleteButton.textContent = 'Delete';
+    const setNameInput = document.createElement('input');
+    setNameInput.className = 'config-input';
+    setNameInput.type = 'text';
+    setNameInput.placeholder = 'Name this parameter set';
+    const saveSetButton = document.createElement('button');
+    saveSetButton.className = 'btn-secondary';
+    saveSetButton.type = 'button';
+    saveSetButton.textContent = 'Save Set';
+    setControls.appendChild(presetSelect);
+    setControls.appendChild(deleteButton);
+    setControls.appendChild(setNameInput);
+    setControls.appendChild(saveSetButton);
+    body.appendChild(setControls);
+
+    const inputList = document.createElement('div');
+    inputList.className = 'run-parameter-list';
+    const inputs = new Map();
+    for (const parameter of parameters) {
+      const field = document.createElement('label');
+      field.className = 'run-parameter-field';
+      const label = document.createElement('span');
+      label.className = 'run-parameter-label';
+      label.textContent = parameter.label || parameter.name;
+      if (parameter.required) {
+        const required = document.createElement('span');
+        required.className = 'run-parameter-required';
+        required.textContent = '*';
+        label.appendChild(required);
+      }
+      field.appendChild(label);
+
+      let control;
+      if (parameter.type === 'boolean') {
+        control = document.createElement('select');
+        control.className = 'config-select';
+        const unset = document.createElement('option');
+        unset.value = '';
+        unset.textContent = parameter.required ? 'Choose true or false…' : 'Not specified';
+        control.appendChild(unset);
+        for (const value of ['true', 'false']) {
+          const option = document.createElement('option');
+          option.value = value;
+          option.textContent = value;
+          control.appendChild(option);
+        }
+        if (!parameter.sensitive && parameter.defaultValue !== undefined && parameter.defaultValue !== null) {
+          control.value = String(parameter.defaultValue);
+        }
+      } else {
+        control = document.createElement(parameter.type === 'array' || parameter.type === 'object' ? 'textarea' : 'input');
+        control.className = 'config-input';
+        if (control.tagName === 'INPUT') {
+          control.type = parameter.sensitive ? 'password' : parameter.type === 'number' ? 'number' : 'text';
+        } else {
+          control.rows = 3;
+          control.spellcheck = false;
+        }
+        if (!parameter.sensitive && parameter.defaultValue !== undefined && parameter.defaultValue !== null) {
+          control.value = typeof parameter.defaultValue === 'string'
+            ? parameter.defaultValue
+            : JSON.stringify(parameter.defaultValue);
+        }
+        control.placeholder = parameter.type === 'array' || parameter.type === 'object'
+          ? `Enter a JSON ${parameter.type}`
+          : parameter.sensitive ? 'Enter a value for this run (not saved)' : '';
+      }
+      control.dataset.parameterName = parameter.name;
+      inputs.set(parameter.name, control);
+      field.appendChild(control);
+      inputList.appendChild(field);
+    }
+    body.appendChild(inputList);
+
+    const footer = document.createElement('div');
+    footer.className = 'params-modal-footer';
+    const cancelButton = document.createElement('button');
+    cancelButton.className = 'btn-secondary';
+    cancelButton.type = 'button';
+    cancelButton.textContent = 'Cancel';
+    const runButton = document.createElement('button');
+    runButton.className = 'btn-primary';
+    runButton.type = 'button';
+    runButton.textContent = previewActivityId
+      ? 'Preview'
+      : runUntilActivityId ? 'Run Until Step' : 'Run';
+    footer.appendChild(cancelButton);
+    footer.appendChild(runButton);
+    modal.appendChild(header);
+    modal.appendChild(body);
+    modal.appendChild(footer);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+
+    const identity = getWorkflowParameterIdentity(workflow);
+    runParameterModal = {
+      overlay,
+      parameters,
+      inputs,
+      presetSelect,
+      deleteButton,
+      workflow,
+      previewActivityId: previewActivityId || null,
+      runUntilActivityId: runUntilActivityId || null,
+      identity
+    };
+    currentParameterSets = [];
+    renderParameterSetControls();
+    vscode.postMessage({ type: 'loadParameterSets', workflowIdentity: identity });
+
+    presetSelect.addEventListener('change', () => {
+      const selected = currentParameterSets.find(set => set.name === presetSelect.value);
+      if (!selected) return;
+      for (const parameter of parameters) {
+        const control = inputs.get(parameter.name);
+        if (!control) continue;
+        if (parameter.sensitive) {
+          control.value = '';
+          continue;
+        }
+        const value = selected.values && selected.values[parameter.name];
+        control.value = value === undefined || value === null
+          ? ''
+          : typeof value === 'string' ? value : JSON.stringify(value);
+      }
+    });
+
+    deleteButton.addEventListener('click', () => {
+      if (!presetSelect.value) return;
+      vscode.postMessage({
+        type: 'deleteParameterSet',
+        workflowIdentity: identity,
+        name: presetSelect.value
+      });
+    });
+
+    saveSetButton.addEventListener('click', () => {
+      const name = setNameInput.value.trim();
+      if (!name) {
+        showNotification('Enter a name for the parameter set.', 'warning', 2500);
+        setNameInput.focus();
+        return;
+      }
+      try {
+        const values = readRunParameterValues(false);
+        vscode.postMessage({
+          type: 'saveParameterSet',
+          workflowIdentity: identity,
+          name,
+          values,
+          workflow
+        });
+      } catch (error) {
+        showNotification(error.message, 'error', 3000);
+      }
+    });
+
+    const close = () => {
+      overlay.remove();
+      if (runParameterModal && runParameterModal.overlay === overlay) runParameterModal = null;
+    };
+    cancelButton.addEventListener('click', close);
+    overlay.addEventListener('click', event => {
+      if (event.target === overlay) close();
+    });
+    runButton.addEventListener('click', () => {
+      try {
+        const values = readRunParameterValues(true);
+        close();
+        startWorkflowExecution(workflow, values, previewActivityId || null, runUntilActivityId || null);
+      } catch (error) {
+        showNotification(error.message, 'error', 3000);
+      }
+    });
+  }
+
   paramsBtn.addEventListener('click', openParamsModal);
 
   function modalEl(className, text) {
@@ -2382,7 +2991,10 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (paramsModal) closeParamsModal();
+      if (runParameterModal) {
+        runParameterModal.overlay.remove();
+        runParameterModal = null;
+      } else if (paramsModal) closeParamsModal();
       else if (configPanelNodeId) closeConfigPanel();
     }
   });
@@ -3663,9 +4275,11 @@
     }
     tableHtml += '</tbody></table>';
 
-    const moreHtml = rowCount > rows.length
-      ? '<div class="data-preview-more">Showing ' + rows.length + ' of ' + rowCount + ' rows</div>'
-      : '';
+    const moreHtml = preview.sampleLimit
+      ? '<div class="data-preview-more">Showing ' + rows.length + ' sampled rows; each workflow step is capped at ' + esc(String(preview.sampleLimit)) + ' rows for this preview.</div>'
+      : rowCount > rows.length
+        ? '<div class="data-preview-more">Showing ' + rows.length + ' of ' + rowCount + ' rows</div>'
+        : '';
 
     const act = activities.find(a => a.type === node.type);
     const title = node.displayName || (act ? act.displayName : node.type);

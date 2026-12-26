@@ -2,8 +2,14 @@
 const path = require('path');
 const fs = require('fs');
 const XLSX = require('xlsx');
-const { executeWorkflow, validateWorkflow } = require('../engine/workflow/workflowEngine');
+const {
+    executeWorkflow,
+    validateWorkflow,
+    createPreviewWorkflow,
+    createWorkflowUntilStep
+} = require('../engine/workflow/workflowEngine');
 const { getActivities, getActivity } = require('../engine/workflow/activityRegistry');
+const { getWorkflowTemplates } = require('../services/workflowTemplates');
 const templateService = require('../services/templateService');
 const { SchedulerEngine } = require('../engine/scheduler/schedulerEngine');
 const { SchedulerStore } = require('../engine/scheduler/schedulerStore');
@@ -12,6 +18,10 @@ suite('Workflow Engine Test Suite', () => {
     const testDir = path.join(__dirname, 'temp_test_workflow');
     const inputCsvPath = path.join(testDir, 'input.csv');
     const outputCsvPath = path.join(testDir, 'output.csv');
+    const runUntilOutputPath = path.join(testDir, 'run_until_output.csv');
+    const runUntilYesPath = path.join(testDir, 'run_until_yes.csv');
+    const runUntilNoPath = path.join(testDir, 'run_until_no.csv');
+    const runUntilLaterPath = path.join(testDir, 'run_until_later.csv');
     const ifElseOutputPath = path.join(testDir, 'if_else_output.csv');
     const forEachOutputPath = path.join(testDir, 'for_each_output.csv');
     const inputXlsxPath = path.join(testDir, 'input.xlsx');
@@ -58,6 +68,12 @@ suite('Workflow Engine Test Suite', () => {
         }
         if (fs.existsSync(outputCsvPath)) {
             await fs.promises.unlink(outputCsvPath);
+        }
+        if (fs.existsSync(runUntilOutputPath)) {
+            await fs.promises.unlink(runUntilOutputPath);
+        }
+        for (const filePath of [runUntilYesPath, runUntilNoPath, runUntilLaterPath]) {
+            if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
         }
         if (fs.existsSync(ifElseOutputPath)) {
             await fs.promises.unlink(ifElseOutputPath);
@@ -125,6 +141,225 @@ suite('Workflow Engine Test Suite', () => {
         const result = validateWorkflow(invalidDef);
         assert.strictEqual(result.valid, false);
         assert.ok(result.error.includes('filePath'));
+    });
+
+    test('Built-in workflow templates conform to the workflow engine schema', () => {
+        for (const template of getWorkflowTemplates()) {
+            const result = validateWorkflow(template.workflow);
+            assert.strictEqual(result.valid, true, `${template.name} should validate: ${result.error}`);
+        }
+    });
+
+    test('Sensitive workflow parameters cannot persist default values', () => {
+        const result = validateWorkflow({
+            name: 'Sensitive parameter check',
+            parameters: [{ name: 'apiToken', type: 'string', sensitive: true, defaultValue: 'do-not-store' }],
+            activities: [{ id: 'sample', type: 'sampleData', config: {} }]
+        });
+        assert.strictEqual(result.valid, false);
+        assert.ok(result.error.includes('cannot store a default value'));
+    });
+
+    test('Creates a bounded preview containing only upstream safe activities', () => {
+        const workflow = {
+            name: 'Preview check',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath, limitRows: 0 } },
+                { id: 'profile', type: 'dataProfile', config: { includeStats: 'basic', maxDistinctValues: 5 } },
+                { id: 'write', type: 'writeCsv', config: { filePath: outputCsvPath } }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'profile', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'profile', port: 'output' }, target: { nodeId: 'write', port: 'input' } }
+            ]
+        };
+        const preview = createPreviewWorkflow(workflow, 'profile', 25);
+        assert.deepStrictEqual(preview.activities.map(activity => activity.id), ['read', 'profile']);
+        assert.strictEqual(preview.activities[0].config.limitRows, 25);
+        assert.strictEqual(preview.edges.length, 1);
+        assert.throws(() => createPreviewWorkflow(workflow, 'write'), /side effects/i);
+    });
+
+    test('Creates a normal execution path through the selected step only', async () => {
+        if (fs.existsSync(runUntilOutputPath)) {
+            await fs.promises.unlink(runUntilOutputPath);
+        }
+        const workflow = {
+            name: 'Run until check',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'filter', type: 'filter', config: { column: 'age', operator: '>=', value: 30 } },
+                { id: 'write', type: 'writeCsv', config: { filePath: runUntilOutputPath } }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'filter', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'filter', port: 'output' }, target: { nodeId: 'write', port: 'input' } }
+            ]
+        };
+        const runUntil = createWorkflowUntilStep(workflow, 'filter');
+        assert.deepStrictEqual(runUntil.activities.map(activity => activity.id), ['read', 'filter']);
+        assert.strictEqual(runUntil.edges.length, 1);
+        assert.deepStrictEqual(
+            createWorkflowUntilStep(workflow, 'write').activities.map(activity => activity.id),
+            ['read', 'filter', 'write']
+        );
+
+        const execution = await executeWorkflow(runUntil);
+        assert.strictEqual(execution.success, true);
+        assert.ok(execution.results.filter);
+        assert.strictEqual(fs.existsSync(runUntilOutputPath), false);
+
+        const boundedExecution = await executeWorkflow(workflow, { stopAfterActivityId: 'filter' });
+        assert.strictEqual(boundedExecution.success, true);
+        assert.deepStrictEqual(Object.keys(boundedExecution.results), ['read', 'filter']);
+        assert.strictEqual(fs.existsSync(runUntilOutputPath), false);
+
+        const outputExecution = await executeWorkflow(workflow, { stopAfterActivityId: 'write' });
+        assert.strictEqual(outputExecution.success, true);
+        assert.ok(fs.existsSync(runUntilOutputPath), 'The selected target activity itself should execute.');
+        await fs.promises.unlink(runUntilOutputPath);
+
+        const unknownTargetExecution = await executeWorkflow(workflow, { stopAfterActivityId: 'missing' });
+        assert.strictEqual(unknownTargetExecution.success, false);
+        assert.match(unknownTargetExecution.error, /unknown activity/i);
+        assert.throws(
+            () => createWorkflowUntilStep(workflow, 'missing'),
+            /selected activity could not be found/i
+        );
+    });
+
+    test('Run Until a nested branch step skips the opposite and later branch steps', async () => {
+        for (const filePath of [runUntilYesPath, runUntilNoPath, runUntilLaterPath]) {
+            if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
+        }
+        const workflow = {
+            name: 'Nested run-until check',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'condition',
+                    type: 'ifElse',
+                    config: {
+                        conditionType: 'row',
+                        column: 'age',
+                        operator: '>=',
+                        value: 30,
+                        thenSteps: [
+                            { id: 'write_yes', type: 'writeCsv', config: { filePath: runUntilYesPath } },
+                            { id: 'write_yes_later', type: 'writeCsv', config: { filePath: runUntilLaterPath } }
+                        ],
+                        elseSteps: [
+                            { id: 'write_no', type: 'writeCsv', config: { filePath: runUntilNoPath } }
+                        ]
+                    }
+                }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'condition', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'condition', port: 'then' }, target: { nodeId: 'write_yes', port: 'input' } },
+                { id: 'e3', source: { nodeId: 'write_yes', port: 'output' }, target: { nodeId: 'write_yes_later', port: 'input' } },
+                { id: 'e4', source: { nodeId: 'condition', port: 'else' }, target: { nodeId: 'write_no', port: 'input' } }
+            ]
+        };
+
+        const runUntilCondition = createWorkflowUntilStep(workflow, 'condition');
+        assert.deepStrictEqual(runUntilCondition.activities[1].config.thenSteps.map(step => step.id), ['write_yes', 'write_yes_later']);
+        assert.deepStrictEqual(runUntilCondition.activities[1].config.elseSteps.map(step => step.id), ['write_no']);
+
+        const runUntilYes = createWorkflowUntilStep(workflow, 'write_yes');
+        assert.deepStrictEqual(runUntilYes.activities[1].config.thenSteps.map(step => step.id), ['write_yes']);
+        assert.deepStrictEqual(runUntilYes.activities[1].config.elseSteps, []);
+        assert.strictEqual(runUntilYes.edges.some(edge => edge.target.nodeId === 'write_no'), false);
+        assert.strictEqual(runUntilYes.edges.some(edge => edge.target.nodeId === 'write_yes_later'), false);
+        const nestedTargetIsTopLevel = runUntilYes.activities.some(activity => activity.id === 'write_yes');
+        const yesExecution = await executeWorkflow(runUntilYes, {
+            stopAfterActivityId: nestedTargetIsTopLevel ? 'write_yes' : undefined
+        });
+        assert.strictEqual(yesExecution.success, true, yesExecution.error);
+        assert.strictEqual(fs.existsSync(runUntilYesPath), true);
+        assert.strictEqual(fs.existsSync(runUntilNoPath), false);
+        assert.strictEqual(fs.existsSync(runUntilLaterPath), false);
+
+        await fs.promises.unlink(runUntilYesPath);
+        const runUntilNo = createWorkflowUntilStep(workflow, 'write_no');
+        assert.deepStrictEqual(runUntilNo.activities[1].config.thenSteps, []);
+        assert.deepStrictEqual(runUntilNo.activities[1].config.elseSteps.map(step => step.id), ['write_no']);
+        const nestedNoTargetIsTopLevel = runUntilNo.activities.some(activity => activity.id === 'write_no');
+        const noExecution = await executeWorkflow(runUntilNo, {
+            stopAfterActivityId: nestedNoTargetIsTopLevel ? 'write_no' : undefined
+        });
+        assert.strictEqual(noExecution.success, true, noExecution.error);
+        assert.strictEqual(fs.existsSync(runUntilYesPath), false);
+        assert.strictEqual(fs.existsSync(runUntilNoPath), true);
+    });
+
+    test('Preview execution caps rows before passing data to the next step', async () => {
+        const preview = createPreviewWorkflow({
+            name: 'Bounded source preview',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath, limitRows: 0 } }
+            ]
+        }, 'read');
+        const execution = await executeWorkflow(preview, { previewRowLimit: 2 });
+        assert.strictEqual(execution.success, true);
+        assert.strictEqual(execution.results.read.dataset.getRowCount(), 2);
+    });
+
+    test('Validate Data quality gate fails when invalid rows exceed its threshold', async () => {
+        const states = [];
+        const execution = await executeWorkflow({
+            name: 'Data quality gate',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'gate',
+                    type: 'validateData',
+                    config: {
+                        rules: '[{"column":"age","check":"min","value":30}]',
+                        mode: 'failOnInvalid',
+                        maxInvalidRows: 2
+                    }
+                },
+                { id: 'write', type: 'writeCsv', config: { filePath: outputCsvPath } }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'gate', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'gate', port: 'output' }, target: { nodeId: 'write', port: 'input' } }
+            ]
+        }, {
+            onStateChange(activityId, state, stats, error) {
+                states.push({ activityId, state, stats, error });
+            }
+        });
+
+        assert.strictEqual(execution.success, false);
+        assert.match(execution.error, /3 invalid row\(s\)/);
+        const gateFailure = states.find(item => item.activityId === 'gate' && item.state === 'Failed');
+        assert.ok(gateFailure);
+        assert.strictEqual(gateFailure.stats.rowsInvalid, 3);
+    });
+
+    test('Validate Data quality gate passes when invalid rows equal its threshold', async () => {
+        const execution = await executeWorkflow({
+            name: 'Data quality gate threshold boundary',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'gate',
+                    type: 'validateData',
+                    config: {
+                        rules: '[{"column":"age","check":"min","value":30}]',
+                        mode: 'failOnInvalid',
+                        maxInvalidRows: 3
+                    }
+                }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'gate', port: 'input' } }
+            ]
+        });
+        assert.strictEqual(execution.success, true);
+        assert.strictEqual(execution.results.gate.dataset.getRowCount(), 5);
     });
 
     test('Validates nested ifElse and forEach blocks recursively', () => {
