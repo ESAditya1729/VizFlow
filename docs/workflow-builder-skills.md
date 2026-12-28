@@ -4,7 +4,7 @@ Use this skill when an AI agent is asked to **create, edit, explain, review, or
 troubleshoot a VizFlow workflow**: a JSON document saved with the `.vizflow`
 extension. This is a repository reference, not an automatically installed agent
 plugin. For the interactive RBQL Console, use the separate
-[RBQL console skill](docs/rbql-console-skills.md).
+[RBQL console skill](rbql-console-skills.md).
 
 All source paths below are relative to the repository root.
 
@@ -12,12 +12,12 @@ All source paths below are relative to the repository root.
 
 Before generating, editing, or validating workflow JSON, read:
 
-1. [AGENTS.md](AGENTS.md) — repository rules.
-2. [AI_CONTEXT.md](AI_CONTEXT.md) — workflow conventions, XML mapping format,
+1. [AGENTS.md](../AGENTS.md) — repository rules.
+2. [AI_CONTEXT.md](../AI_CONTEXT.md) — workflow conventions, XML mapping format,
    validation rules (§11), and pitfalls (§12).
-3. [Activity catalog](docs/workflow-catalog.md) — generated activity `type`
+3. [Activity catalog](workflow-catalog.md) — generated activity `type`
    names, config fields, required flags, operations, and allowed options.
-4. [JSON Schema](docs/workflow-schema.json) — serialized JSON shapes and types.
+4. [JSON Schema](workflow-schema.json) — serialized JSON shapes and types.
 
 **Do not invent activities, fields, operations, variables, or column names.**
 Use the catalog for the supported configuration surface and inspect the live
@@ -489,7 +489,7 @@ non-builtin variables back over caller values, not only `setVariable` results.
 ## 9. RBQL, analysis, validation, and joins
 
 For detailed expression and pipeline rules, read the
-[RBQL console skill](docs/rbql-console-skills.md), but keep console-only controls
+[RBQL console skill](rbql-console-skills.md), but keep console-only controls
 out of workflow JSON. A workflow `query` has only the fields advertised in the
 catalog; there is no console Join Table setting or arbitrary second-input field.
 

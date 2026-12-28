@@ -403,7 +403,7 @@ When changing this guide or diagnosing an incompatibility, inspect:
 
 This guide is for the **interactive console**, not a `.vizflow` file or a
 standalone SQL engine. All source paths above are relative to the repository
-root. For workflow JSON, use the [workflow-authoring skill](../Skills.md) and
+root. For workflow JSON, use the [workflow-authoring skill](workflow-builder-skills.md) and
 first read `AI_CONTEXT.md`, `docs/workflow-catalog.md`, and
 `docs/workflow-schema.json` as required by `AGENTS.md`; verify workflow-specific
 options separately. Do not copy presumed console settings into workflow activity
