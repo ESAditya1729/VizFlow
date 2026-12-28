@@ -113,11 +113,21 @@ async function checkFileWritable(filePath, options = {}) {
     } catch (error) {
         if (error.code === 'ENOENT') {
             const dir = path.dirname(filePath);
+            // A missing folder is fine: writers create it. Check the nearest existing ancestor.
+            let existing = dir;
+            while (existing !== path.dirname(existing)) {
+                try {
+                    await fs.promises.access(existing, fs.constants.F_OK);
+                    break;
+                } catch {
+                    existing = path.dirname(existing);
+                }
+            }
             try {
-                await fs.promises.access(dir, fs.constants.W_OK);
+                await fs.promises.access(existing, fs.constants.W_OK);
                 return { writable: true };
             } catch {
-                return { writable: false, error: `Directory "${dir}" is not writable` };
+                return { writable: false, error: `Directory "${existing}" is not writable` };
             }
         }
         return { writable: false, error: `Cannot access file: ${error.message}` };

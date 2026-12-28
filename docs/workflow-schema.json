@@ -38,9 +38,28 @@
     },
     "edges": {
       "type": "array",
-      "description": "Visual connections (arrows) between activities on the canvas. These define the DAG layout but do not affect execution order.",
+      "description": "Connections (arrows) between activities. When present they define execution order and data flow: an activity runs after everything connected to its input and receives that activity's dataset. A target activity accepts one incoming connection unless it supports more (e.g. unionDatasets); joinDatasets has a second \"input2\" port. Cycles, self-loops and unknown ids are rejected. Without edges, activities run in array order.",
       "items": {
         "$ref": "#/definitions/edge"
+      }
+    },
+    "layout": {
+      "type": "object",
+      "description": "Optional editor-only canvas positions, keyed by activity id. Does not affect execution.",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "x",
+          "y"
+        ],
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        }
       }
     }
   },
@@ -75,6 +94,11 @@
           "default": false,
           "description": "Required parameters must resolve to a non-empty value."
         },
+        "sensitive": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sensitive values are prompted for each run and excluded from saved parameter sets and workflow defaults."
+        },
         "defaultValue": {
           "description": "Applied when the value is not provided; may contain {{variable}} placeholders; coerced to the declared type."
         }
@@ -107,10 +131,11 @@
             "port": {
               "type": "string",
               "enum": [
-                "input",
-                "output"
+                "output",
+                "then",
+                "else"
               ],
-              "description": "Source port type."
+              "description": "Source port: \"output\" for normal activities; \"then\"/\"else\" for ifElse branches (an ifElse \"output\" is the merged result after both branches)."
             }
           }
         },
@@ -129,9 +154,9 @@
               "type": "string",
               "enum": [
                 "input",
-                "output"
+                "input2"
               ],
-              "description": "Target port type."
+              "description": "Target port: \"input\" for the main dataset; \"input2\" is the right-hand input of joinDatasets."
             }
           }
         },
@@ -158,6 +183,12 @@
         },
         {
           "$ref": "#/definitions/activity/listFiles"
+        },
+        {
+          "$ref": "#/definitions/activity/readText"
+        },
+        {
+          "$ref": "#/definitions/activity/readJson"
         },
         {
           "$ref": "#/definitions/activity/filter"
@@ -191,6 +222,24 @@
         },
         {
           "$ref": "#/definitions/activity/xmlTransform"
+        },
+        {
+          "$ref": "#/definitions/activity/renameColumns"
+        },
+        {
+          "$ref": "#/definitions/activity/dropColumns"
+        },
+        {
+          "$ref": "#/definitions/activity/addColumn"
+        },
+        {
+          "$ref": "#/definitions/activity/fillNulls"
+        },
+        {
+          "$ref": "#/definitions/activity/limitRows"
+        },
+        {
+          "$ref": "#/definitions/activity/unionDatasets"
         },
         {
           "$ref": "#/definitions/activity/query"
@@ -256,6 +305,12 @@
           "$ref": "#/definitions/activity/callWorkflow"
         },
         {
+          "$ref": "#/definitions/activity/failWorkflow"
+        },
+        {
+          "$ref": "#/definitions/activity/fileOperation"
+        },
+        {
           "$ref": "#/definitions/activity/execPowerShell"
         },
         {
@@ -305,6 +360,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -378,6 +442,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -458,6 +531,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -498,6 +580,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -564,6 +655,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -595,6 +695,125 @@
         }
       }
     },
+    "activity/readText": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "readText"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "filePath": {
+              "description": "Path to the text file to read",
+              "type": "string"
+            },
+            "encoding": {
+              "description": "File encoding (default: utf8)",
+              "type": "string",
+              "enum": [
+                "utf8",
+                "ascii",
+                "latin1"
+              ]
+            },
+            "skipEmptyLines": {
+              "description": "Drop blank lines (default: true)",
+              "type": "boolean"
+            },
+            "variableName": {
+              "description": "Optional variable that receives the complete file text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "filePath"
+          ]
+        }
+      }
+    },
+    "activity/readJson": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "readJson"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "filePath": {
+              "description": "Path to the JSON file to read",
+              "type": "string"
+            },
+            "dataPath": {
+              "description": "Dot path to the array/object to load (default: the whole document)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "filePath"
+          ]
+        }
+      }
+    },
     "activity/filter": {
       "type": "object",
       "additionalProperties": false,
@@ -619,6 +838,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -684,6 +912,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -799,6 +1036,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -850,6 +1096,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -912,6 +1167,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -956,12 +1220,21 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "rightFilePath": {
-              "description": "Absolute or workspace-relative path to the CSV or JSON file to join against",
+              "description": "Absolute or workspace-relative path to the CSV or JSON file to join against. Leave empty when another activity is connected to the right (input2) port.",
               "type": "string"
             },
             "rightSourceType": {
@@ -996,7 +1269,6 @@
             }
           },
           "required": [
-            "rightFilePath",
             "leftKey"
           ]
         }
@@ -1026,6 +1298,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1097,6 +1378,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1149,6 +1439,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1210,6 +1509,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1258,6 +1566,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1296,6 +1613,344 @@
         }
       }
     },
+    "activity/renameColumns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "renameColumns"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mapping": {
+              "description": "One \"oldName=newName\" pair per line (or comma-separated)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mapping"
+          ]
+        }
+      }
+    },
+    "activity/dropColumns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "dropColumns"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "columns": {
+              "description": "Comma-separated column names to remove",
+              "type": "string"
+            }
+          },
+          "required": [
+            "columns"
+          ]
+        }
+      }
+    },
+    "activity/addColumn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "addColumn"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "columnName": {
+              "description": "Name of the column to add (an existing column is overwritten)",
+              "type": "string"
+            },
+            "valueType": {
+              "description": "How the value is produced",
+              "type": "string",
+              "enum": [
+                "constant",
+                "rowNumber",
+                "copyColumn",
+                "expression"
+              ]
+            },
+            "value": {
+              "description": "Value for every row (Constant). Supports {{variable}} placeholders.",
+              "type": "string"
+            },
+            "sourceColumn": {
+              "description": "Column to copy (Copy Column)",
+              "type": "string"
+            },
+            "expression": {
+              "description": "JavaScript expression using row.<column> or row[\"column name\"], index (0-based) and vars (workflow variables)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "columnName",
+            "valueType"
+          ]
+        }
+      }
+    },
+    "activity/fillNulls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "fillNulls"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fillValue": {
+              "description": "Value to use for empty cells (e.g. 0 or N/A)",
+              "type": "string"
+            },
+            "columns": {
+              "description": "Comma-separated columns to fill (default: all columns)",
+              "type": "string"
+            },
+            "treatBlankAsEmpty": {
+              "description": "Also fill cells that only contain spaces (default: true)",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "fillValue"
+          ]
+        }
+      }
+    },
+    "activity/limitRows": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "limitRows"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "description": "Number of rows to keep",
+              "type": "number"
+            },
+            "from": {
+              "description": "Which end of the dataset to keep (default: top)",
+              "type": "string",
+              "enum": [
+                "top",
+                "bottom"
+              ]
+            },
+            "skip": {
+              "description": "Rows to skip from the top before taking the first N (only for Top)",
+              "type": "number"
+            }
+          },
+          "required": [
+            "count"
+          ]
+        }
+      }
+    },
+    "activity/unionDatasets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "unionDatasets"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sourceColumn": {
+              "description": "Optional new column that records which input (1, 2, 3 ...) each row came from",
+              "type": "string"
+            },
+            "distinct": {
+              "description": "Keep only the first occurrence of identical rows (default: false)",
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
     "activity/query": {
       "type": "object",
       "additionalProperties": false,
@@ -1320,6 +1975,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1369,6 +2033,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1413,6 +2086,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1462,6 +2144,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1527,6 +2218,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1605,6 +2305,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1656,6 +2365,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1665,12 +2383,17 @@
               "type": "string"
             },
             "mode": {
-              "description": "\"annotate\" keeps every row and adds __validation_status / __validation_errors; \"filterInvalid\" removes failed rows (default: annotate)",
+              "description": "\"annotate\" keeps every row and adds validation columns; \"filterInvalid\" removes failed rows; \"failOnInvalid\" stops the workflow when invalid rows exceed the allowed maximum.",
               "type": "string",
               "enum": [
                 "annotate",
-                "filterInvalid"
+                "filterInvalid",
+                "failOnInvalid"
               ]
+            },
+            "maxInvalidRows": {
+              "description": "Used with failOnInvalid. The workflow fails when invalid rows exceed this count.",
+              "type": "number"
             }
           },
           "required": [
@@ -1703,6 +2426,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -1821,6 +2553,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1913,6 +2654,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -1968,6 +2718,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -2034,6 +2793,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -2135,6 +2903,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2231,6 +3008,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2294,6 +3080,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2355,6 +3150,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -2428,12 +3232,33 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "conditionType": {
+              "description": "Split rows by a column condition, or send everything down one branch based on an expression",
+              "type": "string",
+              "enum": [
+                "row",
+                "expression"
+              ]
+            },
+            "expression": {
+              "description": "Flow Expression mode: JavaScript condition using rowCount, columns and {{variables}}, e.g. rowCount > 0 && {{fileExists}}",
+              "type": "string"
+            },
             "column": {
-              "description": "Column to evaluate the condition on",
+              "description": "Row Condition mode: column to evaluate the condition on",
               "type": "string"
             },
             "operator": {
@@ -2476,11 +3301,7 @@
                 "$ref": "#/definitions/activity"
               }
             }
-          },
-          "required": [
-            "column",
-            "operator"
-          ]
+          }
         }
       }
     },
@@ -2508,6 +3329,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -2573,6 +3403,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2589,7 +3428,10 @@
                 "column",
                 "expression",
                 "variable",
-                "jsonPath"
+                "jsonPath",
+                "rowCount",
+                "columnCount",
+                "columnNames"
               ]
             },
             "value": {
@@ -2653,6 +3495,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2701,6 +3552,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2735,6 +3595,132 @@
         }
       }
     },
+    "activity/failWorkflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "failWorkflow"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "description": "Message shown as the failure reason (supports {{variable}} placeholders)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "message"
+          ]
+        }
+      }
+    },
+    "activity/fileOperation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique id within this workflow (and nested branches)."
+        },
+        "type": {
+          "const": "fileOperation"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Custom display name for this activity on the canvas."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "operation": {
+              "description": "What to do with the path",
+              "type": "string",
+              "enum": [
+                "copy",
+                "move",
+                "delete",
+                "createFolder",
+                "exists"
+              ]
+            },
+            "sourcePath": {
+              "description": "File or folder to operate on (source for copy / move)",
+              "type": "string"
+            },
+            "destinationPath": {
+              "description": "Target path (required for copy and move)",
+              "type": "string"
+            },
+            "overwrite": {
+              "description": "Replace the destination if it already exists (default: false)",
+              "type": "boolean"
+            },
+            "ignoreMissing": {
+              "description": "Do not fail when the source does not exist (copy, move, delete)",
+              "type": "boolean"
+            },
+            "variableName": {
+              "description": "Variable that receives true/false for \"Check Exists\" (default: fileExists)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation",
+            "sourcePath"
+          ]
+        }
+      }
+    },
     "activity/execPowerShell": {
       "type": "object",
       "additionalProperties": false,
@@ -2759,6 +3745,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -2829,6 +3824,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2896,6 +3900,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -2961,6 +3974,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -3025,6 +4047,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -3092,6 +4123,15 @@
           "type": "string",
           "description": "Free-text notes/comments about this activity."
         },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
+        },
         "config": {
           "type": "object",
           "additionalProperties": false,
@@ -3140,6 +4180,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",
@@ -3231,6 +4280,15 @@
         "notes": {
           "type": "string",
           "description": "Free-text notes/comments about this activity."
+        },
+        "onError": {
+          "type": "string",
+          "enum": [
+            "stop",
+            "continue"
+          ],
+          "default": "stop",
+          "description": "\"continue\" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}."
         },
         "config": {
           "type": "object",

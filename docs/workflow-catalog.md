@@ -13,12 +13,12 @@ Each activity below is a valid `type` for a `.vizflow` activity node:
 
 ## Index
 
-- **Input** (7): `listFiles`, `readCsv`, `readExcel`, `readMongo`, `readSql`, `readXml`, `sampleData`
-- **Transformation** (11): `filter`, `fuzzyDeduplicate`, `joinDatasets`, `jsonTransform`, `mergeColumns`, `pivot`, `removeDuplicates`, `selectColumns`, `sort`, `transform`, `xmlTransform`
+- **Input** (9): `listFiles`, `readCsv`, `readExcel`, `readJson`, `readMongo`, `readSql`, `readText`, `readXml`, `sampleData`
+- **Transformation** (17): `addColumn`, `dropColumns`, `fillNulls`, `filter`, `fuzzyDeduplicate`, `joinDatasets`, `jsonTransform`, `limitRows`, `mergeColumns`, `pivot`, `removeDuplicates`, `renameColumns`, `selectColumns`, `sort`, `transform`, `unionDatasets`, `xmlTransform`
 - **Query** (4): `mongoQuery`, `previewQuery`, `query`, `sqlQuery`
 - **Analytics** (6): `aggregate`, `columnStats`, `compareCsv`, `dataProfile`, `groupBy`, `validateData`
 - **Output** (7): `appendText`, `exportMultiple`, `writeCsv`, `writeExcel`, `writeJson`, `writeText`, `writeXml`
-- **Control** (8): `callWorkflow`, `execPowerShell`, `forEach`, `forEachFile`, `ifElse`, `multiTransform`, `setVariable`, `wait`
+- **Control** (10): `callWorkflow`, `execPowerShell`, `failWorkflow`, `fileOperation`, `forEach`, `forEachFile`, `ifElse`, `multiTransform`, `setVariable`, `wait`
 - **Integration** (2): `httpRequest`, `soapRequest`
 
 ## Input
@@ -70,6 +70,15 @@ Reads an Excel file (.xlsx, .xls) into a Dataset with flexible options.
 
 **`dateFormat` options:** `MM/DD/YYYY`, `YYYY-MM-DD`, `DD/MM/YYYY`, `MM-DD-YYYY`, `DD-MM-YYYY`
 
+### `readJson` — 🧾 Read JSON File
+
+Reads a JSON file into a dataset. An array becomes rows; an object becomes a single row. Use "Data Path" to pick a nested array (e.g. "data.items").
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `filePath` | file | yes | — | Path to the JSON file to read |
+| `dataPath` | string | no | — | Dot path to the array/object to load (default: the whole document) |
+
 ### `readMongo` — 🍃 Read Mongo Collection
 
 Reads documents from a MongoDB collection into a Dataset using a saved connection.
@@ -98,6 +107,19 @@ Reads rows from a MySQL or PostgreSQL table into a Dataset using a saved connect
 | `orderBy` | string | no | — | Optional ORDER BY expression, e.g. "created_at DESC" |
 | `limit` | number | no | 1000 | Maximum rows to read (0 = up to 100,000) |
 
+### `readText` — 📄 Read Text File
+
+Reads a text file into a dataset with one row per line (column "line"). Optionally also stores the whole text in a variable.
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `filePath` | file | yes | — | Path to the text file to read |
+| `encoding` | select | no | — | File encoding (default: utf8) |
+| `skipEmptyLines` | boolean | no | — | Drop blank lines (default: true) |
+| `variableName` | string | no | — | Optional variable that receives the complete file text |
+
+**`encoding` options:** `utf8`, `ascii`, `latin1`
+
 ### `readXml` — 📥 Read XML
 
 Reads an XML file into a Dataset, either by auto-flattening a repeating element or via a visual field mapping.
@@ -124,6 +146,38 @@ Creates a sample dataset for testing purposes.
 | `columns` | string | no | — | Comma-separated column names (default: id, name, value, category, date) |
 
 ## Transformation
+
+### `addColumn` — ➕ Add Column
+
+Adds a column with a constant value, a row number, a copy of another column, or a JavaScript expression evaluated per row (e.g. row.price * row.qty).
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `columnName` | string | yes | — | Name of the column to add (an existing column is overwritten) |
+| `valueType` | select | yes | "constant" | How the value is produced |
+| `value` | string | no | — | Value for every row (Constant). Supports {{variable}} placeholders. |
+| `sourceColumn` | string | no | — | Column to copy (Copy Column) |
+| `expression` | text | no | — | JavaScript expression using row.<column> or row["column name"], index (0-based) and vars (workflow variables) |
+
+**`valueType` options:** `constant`, `rowNumber`, `copyColumn`, `expression`
+
+### `dropColumns` — 🗑️ Drop Columns
+
+Removes the listed columns and keeps everything else.
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `columns` | string | yes | — | Comma-separated column names to remove |
+
+### `fillNulls` — 🩹 Fill Empty Values
+
+Replaces empty / null values with a fixed value in the chosen columns (or all columns).
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `fillValue` | string | yes | — | Value to use for empty cells (e.g. 0 or N/A) |
+| `columns` | string | no | — | Comma-separated columns to fill (default: all columns) |
+| `treatBlankAsEmpty` | boolean | no | — | Also fill cells that only contain spaces (default: true) |
 
 ### `filter` — 🔍 Filter Rows
 
@@ -153,11 +207,11 @@ Groups near-duplicate rows by string similarity across one or more columns and m
 
 ### `joinDatasets` — 🔗 Join Datasets
 
-Joins the current dataset with a second dataset loaded from a CSV or JSON file, matching rows on a key column (like a lookup/VLOOKUP merge).
+Joins the current dataset with a second dataset, matching rows on a key column (like a lookup/VLOOKUP merge). The second dataset comes from another activity connected to the "input2" (right) port, or from a CSV/JSON file.
 
 | Config field | Type | Required | Default | Description |
 |--------------|------|----------|---------|-------------|
-| `rightFilePath` | file | yes | — | Absolute or workspace-relative path to the CSV or JSON file to join against |
+| `rightFilePath` | file | no | — | Absolute or workspace-relative path to the CSV or JSON file to join against. Leave empty when another activity is connected to the right (input2) port. |
 | `rightSourceType` | select | no | — | Format of the right-side file (default: csv) |
 | `leftKey` | string | yes | — | Column in the current dataset to match on |
 | `rightKey` | string | no | — | Column in the right dataset to match on (default: same name as Left Join Column) |
@@ -177,6 +231,18 @@ Parses a JSON-string column and spreads nested object fields into new flattened 
 | `column` | string | yes | — | The column containing JSON strings to parse and flatten |
 | `prefix` | string | no | — | Optional prefix added to every generated column name |
 | `skipErrors` | boolean | no | false | When enabled, rows with invalid/non-object JSON are passed through unchanged instead of failing the workflow (default: false) |
+
+### `limitRows` — ✂️ Limit Rows
+
+Keeps only the first or last N rows (optionally skipping rows from the top first).
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `count` | number | yes | — | Number of rows to keep |
+| `from` | select | no | "top" | Which end of the dataset to keep (default: top) |
+| `skip` | number | no | — | Rows to skip from the top before taking the first N (only for Top) |
+
+**`from` options:** `top`, `bottom`
 
 ### `mergeColumns` — 🔀 Merge Columns
 
@@ -216,6 +282,14 @@ Removes duplicate rows based on a column, retaining the first occurrence.
 
 **`keep` options:** `first`, `last`
 
+### `renameColumns` — ✏️ Rename Columns
+
+Renames one or more columns. Provide one "old=new" pair per line (or separated by commas).
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `mapping` | text | yes | — | One "oldName=newName" pair per line (or comma-separated) |
+
 ### `selectColumns` — 📋 Select Columns
 
 Selects or reorders specific columns from the dataset.
@@ -252,6 +326,15 @@ Applies an expression operation to a column.
 | `asNewColumn` | boolean | no | — | If checked, creates a new column instead of replacing existing |
 
 **`opKey` options:** `upper`, `lower`, `titleCase`, `camelCase`, `snakeCase`, `kebabCase`, `trim`, `trimAll`, `clean`, `replace` (params: search, replace), `regexReplace` (params: pattern, replacement), `regexExtract` (params: pattern), `concat` (params: text1, text2, ...), `substring` (params: startIndex, endIndex (optional)), `len`, `countWords`, `reverse`, `padStart` (params: targetLength, padString), `padEnd` (params: targetLength, padString), `truncate` (params: maxLength, suffix (optional)), `slugify`, `extractNumber`, `add` (params: amount), `subtract` (params: amount), `multiply` (params: factor), `divide` (params: divisor), `power` (params: exponent), `sqrt`, `round`, `roundTo` (params: decimals), `ceil`, `floor`, `abs`, `clamp` (params: min, max), `sign`, `percentOf` (params: total), `increment` (params: step (optional)), `decrement` (params: step (optional)), `parseDate`, `formatDate` (params: format (YYYY-MM-DD, MM/DD/YYYY, etc.)), `extractDatePart` (params: part (year/month/day/hour/minute/second/weekday)), `addDays` (params: days), `dateDiff` (params: compareDate (optional), unit (days/hours/weeks/months/years)), `formatTime` (params: format (HH:mm, hh:mm A, etc.)), `coalesce` (params: fallbackValue), `isNull`, `isNumeric`, `isEmail`, `isPhone`, `isUrl`, `mask` (params: start, end, maskChar (optional)), `eq` (params: compareValue), `neq` (params: compareValue), `gt` (params: compareValue), `gte` (params: compareValue), `lt` (params: compareValue), `lte` (params: compareValue), `ifThen` (params: conditionValue, trueResult, falseResult), `switchCase` (params: case1,value1,case2,value2,...,default)
+
+### `unionDatasets` — 🧩 Union Datasets
+
+Stacks the rows of every connected input on top of each other (columns are matched by name; missing values become empty). Connect several activities to its input.
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `sourceColumn` | string | no | — | Optional new column that records which input (1, 2, 3 ...) each row came from |
+| `distinct` | boolean | no | — | Keep only the first occurrence of identical rows (default: false) |
 
 ### `xmlTransform` — 🔄 XML Transform
 
@@ -403,9 +486,10 @@ Runs data-quality rules (non-null, numeric, email, pattern, min/max, allowed val
 | Config field | Type | Required | Default | Description |
 |--------------|------|----------|---------|-------------|
 | `rules` | text | yes | — | JSON array of rule objects: {"column", "check", "value?", "pattern?", "message?"}. Checks: notNull, notEmpty, numeric, integer, email, pattern, min, max, in, unique. |
-| `mode` | select | no | "annotate" | "annotate" keeps every row and adds __validation_status / __validation_errors; "filterInvalid" removes failed rows (default: annotate) |
+| `mode` | select | no | "annotate" | "annotate" keeps every row and adds validation columns; "filterInvalid" removes failed rows; "failOnInvalid" stops the workflow when invalid rows exceed the allowed maximum. |
+| `maxInvalidRows` | number | no | 0 | Used with failOnInvalid. The workflow fails when invalid rows exceed this count. |
 
-**`mode` options:** `annotate`, `filterInvalid`
+**`mode` options:** `annotate`, `filterInvalid`, `failOnInvalid`
 
 ## Output
 
@@ -571,6 +655,29 @@ Executes a PowerShell script file or command.
 
 **`parseOutput` options:** `text`, `json`, `csv`
 
+### `failWorkflow` — ⛔ Fail Workflow
+
+Stops the run with a custom error message. Use it in an If-Else branch to enforce preconditions (e.g. "input file is empty").
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `message` | string | yes | — | Message shown as the failure reason (supports {{variable}} placeholders) |
+
+### `fileOperation` — 🗂️ File Operation
+
+Copies, moves/renames or deletes a file or folder, creates a folder, or checks whether a path exists (result stored in a variable). Passes the incoming dataset through unchanged.
+
+| Config field | Type | Required | Default | Description |
+|--------------|------|----------|---------|-------------|
+| `operation` | select | yes | — | What to do with the path |
+| `sourcePath` | file | yes | — | File or folder to operate on (source for copy / move) |
+| `destinationPath` | file | no | — | Target path (required for copy and move) |
+| `overwrite` | boolean | no | — | Replace the destination if it already exists (default: false) |
+| `ignoreMissing` | boolean | no | — | Do not fail when the source does not exist (copy, move, delete) |
+| `variableName` | string | no | — | Variable that receives true/false for "Check Exists" (default: fileExists) |
+
+**`operation` options:** `copy`, `move`, `delete`, `createFolder`, `exists`
+
 ### `forEach` — 🔁 For-Each Block
 
 Groups rows by a column value and runs the inner steps on each group independently. Results are merged back in order.
@@ -605,14 +712,18 @@ Executes inner steps for each file in a folder.
 
 ### `ifElse` — 🔀 If-Else Block
 
-Splits rows by condition: matching rows go through the THEN branch, non-matching through the ELSE branch.
+Splits rows by condition: matching rows go through the THEN branch, non-matching through the ELSE branch. In "Flow Expression" mode the whole dataset goes down one branch based on a variable / row-count expression. Connect the Merged output to continue after the branches.
 
 | Config field | Type | Required | Default | Description |
 |--------------|------|----------|---------|-------------|
-| `column` | string | yes | — | Column to evaluate the condition on |
-| `operator` | select | yes | — | Comparison operator for the condition |
+| `conditionType` | select | no | "row" | Split rows by a column condition, or send everything down one branch based on an expression |
+| `expression` | string | no | — | Flow Expression mode: JavaScript condition using rowCount, columns and {{variables}}, e.g. rowCount > 0 && {{fileExists}} |
+| `column` | string | no | — | Row Condition mode: column to evaluate the condition on |
+| `operator` | select | no | — | Comparison operator for the condition |
 | `value` | string | no | — | Value to compare against (not needed for isEmpty / isNotEmpty) |
 | `caseSensitive` | boolean | no | — | Treat strings case-sensitively (default: true) |
+
+**`conditionType` options:** `row`, `expression`
 
 **`operator` options:** `==`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `startsWith`, `endsWith`, `isEmpty`, `isNotEmpty`, `regex`
 
@@ -647,7 +758,7 @@ Set a variable value for use in later steps.
 | `rowIndex` | number | no | 0 | Row index to extract from (for column source type) |
 | `defaultValue` | string | no | — | Default value if source value is undefined or null |
 
-**`sourceType` options:** `static`, `column`, `expression`, `variable`, `jsonPath`
+**`sourceType` options:** `static`, `column`, `expression`, `variable`, `jsonPath`, `rowCount`, `columnCount`, `columnNames`
 
 ### `wait` — ⏳ Wait
 

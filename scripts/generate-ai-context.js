@@ -252,8 +252,17 @@ function buildJsonSchema(data) {
             },
             edges: {
                 type: 'array',
-                description: 'Visual connections (arrows) between activities on the canvas. These define the DAG layout but do not affect execution order.',
+                description: 'Connections (arrows) between activities. When present they define execution order and data flow: an activity runs after everything connected to its input and receives that activity\'s dataset. A target activity accepts one incoming connection unless it supports more (e.g. unionDatasets); joinDatasets has a second "input2" port. Cycles, self-loops and unknown ids are rejected. Without edges, activities run in array order.',
                 items: { $ref: '#/definitions/edge' }
+            },
+            layout: {
+                type: 'object',
+                description: 'Optional editor-only canvas positions, keyed by activity id. Does not affect execution.',
+                additionalProperties: {
+                    type: 'object',
+                    required: ['x', 'y'],
+                    properties: { x: { type: 'number' }, y: { type: 'number' } }
+                }
             }
         },
         definitions: {
@@ -266,6 +275,7 @@ function buildJsonSchema(data) {
                     label: { type: 'string' },
                     type: { type: 'string', enum: ['string', 'number', 'boolean', 'array', 'object'], default: 'string' },
                     required: { type: 'boolean', default: false, description: 'Required parameters must resolve to a non-empty value.' },
+                    sensitive: { type: 'boolean', default: false, description: 'Sensitive values are prompted for each run and excluded from saved parameter sets and workflow defaults.' },
                     defaultValue: { description: 'Applied when the value is not provided; may contain {{variable}} placeholders; coerced to the declared type.' }
                 }
             },
@@ -280,7 +290,7 @@ function buildJsonSchema(data) {
                         required: ['nodeId', 'port'],
                         properties: {
                             nodeId: { type: 'string', description: 'Source activity ID.' },
-                            port: { type: 'string', enum: ['input', 'output'], description: 'Source port type.' }
+                            port: { type: 'string', enum: ['output', 'then', 'else'], description: 'Source port: "output" for normal activities; "then"/"else" for ifElse branches (an ifElse "output" is the merged result after both branches).' }
                         }
                     },
                     target: {
@@ -288,7 +298,7 @@ function buildJsonSchema(data) {
                         required: ['nodeId', 'port'],
                         properties: {
                             nodeId: { type: 'string', description: 'Target activity ID.' },
-                            port: { type: 'string', enum: ['input', 'output'], description: 'Target port type.' }
+                            port: { type: 'string', enum: ['input', 'input2'], description: 'Target port: "input" for the main dataset; "input2" is the right-hand input of joinDatasets.' }
                         }
                     },
                     label: { type: 'string', description: 'Optional label displayed on the edge.' }
@@ -311,6 +321,12 @@ function buildJsonSchema(data) {
             type: { const: act.type },
             displayName: { type: 'string', description: 'Custom display name for this activity on the canvas.' },
             notes: { type: 'string', description: 'Free-text notes/comments about this activity.' },
+            onError: {
+                type: 'string',
+                enum: ['stop', 'continue'],
+                default: 'stop',
+                description: '"continue" lets the workflow carry on when this activity fails: the input dataset is passed through and the error is stored in {{lastError}} / {{lastErrorActivity}}.'
+            },
             config: {
                 type: 'object',
                 additionalProperties: false

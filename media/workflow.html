@@ -42,6 +42,7 @@
       
       <div class="toolbar-group toolbar-center">
         <button class="btn-toolbar" id="btnNew" title="New Workflow (Ctrl+N)" aria-label="New workflow">📄 New</button>
+        <button class="btn-toolbar" id="btnTemplates" title="Start from a workflow template" aria-label="Browse workflow templates">✨ Templates</button>
         <button class="btn-toolbar" id="btnOpen" title="Open .vizflow (Ctrl+O)" aria-label="Open workflow">📂 Open</button>
         <button class="btn-toolbar" id="btnSave" title="Save (Ctrl+S)" aria-label="Save workflow">💾 Save</button>
         <button class="btn-toolbar" id="btnSaveAs" title="Save As…" aria-label="Save workflow as">💾 As…</button>
@@ -53,6 +54,7 @@
       </div>
       
       <div class="toolbar-group toolbar-right">
+        <button class="btn-toolbar" id="btnCheck" title="Check workflow before running" aria-label="Check workflow">✓ Check</button>
         <button class="btn-run" id="btnRun" title="Run Workflow (Ctrl+Enter)" aria-label="Run workflow">▶ Run</button>
         <button class="btn-stop" id="btnStop" title="Stop" style="display:none" aria-label="Stop workflow">⏹ Stop</button>
         <span class="run-timer" id="runTimer" style="display:none">⏱ 0s</span>
@@ -115,6 +117,13 @@
             <marker id="arrowhead-selected" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
               <polygon points="0 0, 10 3.5, 0 7" fill="var(--vscode-focusBorder, #007fd4)"/>
             </marker>
+            <!-- Run-state arrow markers -->
+            <marker id="arrowhead-done" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="var(--success, #2da680)"/>
+            </marker>
+            <marker id="arrowhead-failed" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+              <polygon points="0 0, 10 3.5, 0 7" fill="var(--error, #c75f8a)"/>
+            </marker>
             <!-- Clip path for node content -->
             <clipPath id="dagNodeClip">
               <rect width="200" height="80" rx="6" ry="6"/>
@@ -150,6 +159,7 @@
           <div class="canvas-empty-shortcuts">
             <kbd>Ctrl+N</kbd> New · <kbd>Ctrl+O</kbd> Open · <kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Run
           </div>
+          <button type="button" class="btn-primary" id="btnEmptyTemplates">✨ Browse starter templates</button>
         </div>
         
         <!-- Minimap -->
@@ -179,6 +189,7 @@
         <div class="canvas-context-menu" id="nodeContextMenu" style="display:none" role="menu">
           <button class="context-item" data-action="editNotes" role="menuitem">📝 Edit Notes</button>
           <button class="context-item" data-action="previewData" role="menuitem">👁 Preview Data</button>
+          <button class="context-item" data-action="runUntilStep" role="menuitem">▶ Run Until This Step</button>
           <button class="context-item" data-action="renameNode" role="menuitem">✏️ Rename</button>
           <button class="context-item" data-action="duplicateNode" role="menuitem">📋 Duplicate</button>
           <button class="context-item" data-action="deleteNode" role="menuitem">🗑 Delete</button>
@@ -206,7 +217,11 @@
     <!-- ═══ LOG PANEL ═══ -->
     <div class="log-container">
       <div class="log-header">
-        <span class="log-title">📋 Execution Log</span>
+        <div class="log-heading">
+          <span class="log-title">Execution Log</span>
+          <span class="log-count" id="logEntryCount">0 entries</span>
+          <span class="log-alert-count" id="logAlertCount" hidden></span>
+        </div>
         <div class="log-actions">
           <span class="log-level-filter">
             <select id="logLevelFilter" aria-label="Log level filter">
@@ -217,14 +232,14 @@
               <option value="error">Error</option>
             </select>
           </span>
-          <button class="btn-icon" id="btnToggleLog" title="Toggle log" aria-label="Toggle log">▾</button>
+          <button class="btn-icon" id="btnToggleLog" title="Collapse execution log" aria-label="Collapse execution log" aria-expanded="true">▾</button>
           <button class="btn-icon" id="btnClearLog" title="Clear log" aria-label="Clear log">✕</button>
         </div>
       </div>
       <div class="log-panel" id="logPanel" role="log" aria-label="Execution log">
         <div class="log-empty">Ready — build a workflow and click Run.</div>
       </div>
-      <div class="log-status" id="logStatus">
+      <div class="log-status" id="logStatus" aria-live="polite">
         <span class="log-status-text">Ready</span>
         <span class="log-status-time" id="logStatusTime"></span>
       </div>

@@ -152,6 +152,16 @@ try {
     fsActivities = [];
 }
 
+// ─── Load Data Tool Activities (rename/drop/add/fill/limit/union) ───────────
+let dataToolsActivities = [];
+try {
+    dataToolsActivities = require('./dataToolsActivities');
+    console.log(`[VizFlow] Loaded ${dataToolsActivities.length} data tool activities`);
+} catch (error) {
+    console.error('[VizFlow] Failed to load dataToolsActivities:', error.message);
+    dataToolsActivities = [];
+}
+
 // Merge XML activities into their existing categories by `category`, so
 // readXml/writeXml/xmlTransform show up alongside readCsv/writeCsv/transform
 // without a new top-level category or any change to activityRegistry.js.
@@ -163,6 +173,7 @@ transformationActivities = [...transformationActivities, ...xmlActivities.filter
 // is an Input-category activity, independent of PowerShell).
 inputActivities = [...inputActivities, ...fsActivities.filter(a => a.category === 'Input')];
 controlActivities = [...controlActivities, ...fsActivities.filter(a => a.category === 'Control')];
+transformationActivities = [...transformationActivities, ...dataToolsActivities.filter(a => a.category === 'Transformation')];
 
 // ─── Category Registry ──────────────────────────────────────────────────────
 

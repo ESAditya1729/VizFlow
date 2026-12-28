@@ -1,9 +1,15 @@
-const assert = require('assert');
+﻿const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 const XLSX = require('xlsx');
-const { executeWorkflow, validateWorkflow } = require('../engine/workflow/workflowEngine');
+const {
+    executeWorkflow,
+    validateWorkflow,
+    createPreviewWorkflow,
+    createWorkflowUntilStep
+} = require('../engine/workflow/workflowEngine');
 const { getActivities, getActivity } = require('../engine/workflow/activityRegistry');
+const { getWorkflowTemplates } = require('../services/workflowTemplates');
 const templateService = require('../services/templateService');
 const { SchedulerEngine } = require('../engine/scheduler/schedulerEngine');
 const { SchedulerStore } = require('../engine/scheduler/schedulerStore');
@@ -12,6 +18,10 @@ suite('Workflow Engine Test Suite', () => {
     const testDir = path.join(__dirname, 'temp_test_workflow');
     const inputCsvPath = path.join(testDir, 'input.csv');
     const outputCsvPath = path.join(testDir, 'output.csv');
+    const runUntilOutputPath = path.join(testDir, 'run_until_output.csv');
+    const runUntilYesPath = path.join(testDir, 'run_until_yes.csv');
+    const runUntilNoPath = path.join(testDir, 'run_until_no.csv');
+    const runUntilLaterPath = path.join(testDir, 'run_until_later.csv');
     const ifElseOutputPath = path.join(testDir, 'if_else_output.csv');
     const forEachOutputPath = path.join(testDir, 'for_each_output.csv');
     const inputXlsxPath = path.join(testDir, 'input.xlsx');
@@ -33,8 +43,8 @@ suite('Workflow Engine Test Suite', () => {
 
         // Write a test Excel file:
         //   Row 1-3: title/metadata rows (to verify headerRow/startRow offsets)
-        //   Row 4:   header  →  id | name | Check Date | amount
-        //   Row 5-7: data    →  3 data rows with Excel date serials in col 3
+        //   Row 4:   header  â†’  id | name | Check Date | amount
+        //   Row 5-7: data    â†’  3 data rows with Excel date serials in col 3
         //   Row 8:   footer total row (to verify skipFooter)
         // Excel serial 46237 = 2026-08-03, 46240 = 2026-08-06
         const ws = XLSX.utils.aoa_to_sheet([
@@ -58,6 +68,12 @@ suite('Workflow Engine Test Suite', () => {
         }
         if (fs.existsSync(outputCsvPath)) {
             await fs.promises.unlink(outputCsvPath);
+        }
+        if (fs.existsSync(runUntilOutputPath)) {
+            await fs.promises.unlink(runUntilOutputPath);
+        }
+        for (const filePath of [runUntilYesPath, runUntilNoPath, runUntilLaterPath]) {
+            if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
         }
         if (fs.existsSync(ifElseOutputPath)) {
             await fs.promises.unlink(ifElseOutputPath);
@@ -125,6 +141,225 @@ suite('Workflow Engine Test Suite', () => {
         const result = validateWorkflow(invalidDef);
         assert.strictEqual(result.valid, false);
         assert.ok(result.error.includes('filePath'));
+    });
+
+    test('Built-in workflow templates conform to the workflow engine schema', () => {
+        for (const template of getWorkflowTemplates()) {
+            const result = validateWorkflow(template.workflow);
+            assert.strictEqual(result.valid, true, `${template.name} should validate: ${result.error}`);
+        }
+    });
+
+    test('Sensitive workflow parameters cannot persist default values', () => {
+        const result = validateWorkflow({
+            name: 'Sensitive parameter check',
+            parameters: [{ name: 'apiToken', type: 'string', sensitive: true, defaultValue: 'do-not-store' }],
+            activities: [{ id: 'sample', type: 'sampleData', config: {} }]
+        });
+        assert.strictEqual(result.valid, false);
+        assert.ok(result.error.includes('cannot store a default value'));
+    });
+
+    test('Creates a bounded preview containing only upstream safe activities', () => {
+        const workflow = {
+            name: 'Preview check',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath, limitRows: 0 } },
+                { id: 'profile', type: 'dataProfile', config: { includeStats: 'basic', maxDistinctValues: 5 } },
+                { id: 'write', type: 'writeCsv', config: { filePath: outputCsvPath } }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'profile', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'profile', port: 'output' }, target: { nodeId: 'write', port: 'input' } }
+            ]
+        };
+        const preview = createPreviewWorkflow(workflow, 'profile', 25);
+        assert.deepStrictEqual(preview.activities.map(activity => activity.id), ['read', 'profile']);
+        assert.strictEqual(preview.activities[0].config.limitRows, 25);
+        assert.strictEqual(preview.edges.length, 1);
+        assert.throws(() => createPreviewWorkflow(workflow, 'write'), /side effects/i);
+    });
+
+    test('Creates a normal execution path through the selected step only', async () => {
+        if (fs.existsSync(runUntilOutputPath)) {
+            await fs.promises.unlink(runUntilOutputPath);
+        }
+        const workflow = {
+            name: 'Run until check',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'filter', type: 'filter', config: { column: 'age', operator: '>=', value: 30 } },
+                { id: 'write', type: 'writeCsv', config: { filePath: runUntilOutputPath } }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'filter', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'filter', port: 'output' }, target: { nodeId: 'write', port: 'input' } }
+            ]
+        };
+        const runUntil = createWorkflowUntilStep(workflow, 'filter');
+        assert.deepStrictEqual(runUntil.activities.map(activity => activity.id), ['read', 'filter']);
+        assert.strictEqual(runUntil.edges.length, 1);
+        assert.deepStrictEqual(
+            createWorkflowUntilStep(workflow, 'write').activities.map(activity => activity.id),
+            ['read', 'filter', 'write']
+        );
+
+        const execution = await executeWorkflow(runUntil);
+        assert.strictEqual(execution.success, true);
+        assert.ok(execution.results.filter);
+        assert.strictEqual(fs.existsSync(runUntilOutputPath), false);
+
+        const boundedExecution = await executeWorkflow(workflow, { stopAfterActivityId: 'filter' });
+        assert.strictEqual(boundedExecution.success, true);
+        assert.deepStrictEqual(Object.keys(boundedExecution.results), ['read', 'filter']);
+        assert.strictEqual(fs.existsSync(runUntilOutputPath), false);
+
+        const outputExecution = await executeWorkflow(workflow, { stopAfterActivityId: 'write' });
+        assert.strictEqual(outputExecution.success, true);
+        assert.ok(fs.existsSync(runUntilOutputPath), 'The selected target activity itself should execute.');
+        await fs.promises.unlink(runUntilOutputPath);
+
+        const unknownTargetExecution = await executeWorkflow(workflow, { stopAfterActivityId: 'missing' });
+        assert.strictEqual(unknownTargetExecution.success, false);
+        assert.match(unknownTargetExecution.error, /unknown activity/i);
+        assert.throws(
+            () => createWorkflowUntilStep(workflow, 'missing'),
+            /selected activity could not be found/i
+        );
+    });
+
+    test('Run Until a nested branch step skips the opposite and later branch steps', async () => {
+        for (const filePath of [runUntilYesPath, runUntilNoPath, runUntilLaterPath]) {
+            if (fs.existsSync(filePath)) await fs.promises.unlink(filePath);
+        }
+        const workflow = {
+            name: 'Nested run-until check',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'condition',
+                    type: 'ifElse',
+                    config: {
+                        conditionType: 'row',
+                        column: 'age',
+                        operator: '>=',
+                        value: 30,
+                        thenSteps: [
+                            { id: 'write_yes', type: 'writeCsv', config: { filePath: runUntilYesPath } },
+                            { id: 'write_yes_later', type: 'writeCsv', config: { filePath: runUntilLaterPath } }
+                        ],
+                        elseSteps: [
+                            { id: 'write_no', type: 'writeCsv', config: { filePath: runUntilNoPath } }
+                        ]
+                    }
+                }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'condition', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'condition', port: 'then' }, target: { nodeId: 'write_yes', port: 'input' } },
+                { id: 'e3', source: { nodeId: 'write_yes', port: 'output' }, target: { nodeId: 'write_yes_later', port: 'input' } },
+                { id: 'e4', source: { nodeId: 'condition', port: 'else' }, target: { nodeId: 'write_no', port: 'input' } }
+            ]
+        };
+
+        const runUntilCondition = createWorkflowUntilStep(workflow, 'condition');
+        assert.deepStrictEqual(runUntilCondition.activities[1].config.thenSteps.map(step => step.id), ['write_yes', 'write_yes_later']);
+        assert.deepStrictEqual(runUntilCondition.activities[1].config.elseSteps.map(step => step.id), ['write_no']);
+
+        const runUntilYes = createWorkflowUntilStep(workflow, 'write_yes');
+        assert.deepStrictEqual(runUntilYes.activities[1].config.thenSteps.map(step => step.id), ['write_yes']);
+        assert.deepStrictEqual(runUntilYes.activities[1].config.elseSteps, []);
+        assert.strictEqual(runUntilYes.edges.some(edge => edge.target.nodeId === 'write_no'), false);
+        assert.strictEqual(runUntilYes.edges.some(edge => edge.target.nodeId === 'write_yes_later'), false);
+        const nestedTargetIsTopLevel = runUntilYes.activities.some(activity => activity.id === 'write_yes');
+        const yesExecution = await executeWorkflow(runUntilYes, {
+            stopAfterActivityId: nestedTargetIsTopLevel ? 'write_yes' : undefined
+        });
+        assert.strictEqual(yesExecution.success, true, yesExecution.error);
+        assert.strictEqual(fs.existsSync(runUntilYesPath), true);
+        assert.strictEqual(fs.existsSync(runUntilNoPath), false);
+        assert.strictEqual(fs.existsSync(runUntilLaterPath), false);
+
+        await fs.promises.unlink(runUntilYesPath);
+        const runUntilNo = createWorkflowUntilStep(workflow, 'write_no');
+        assert.deepStrictEqual(runUntilNo.activities[1].config.thenSteps, []);
+        assert.deepStrictEqual(runUntilNo.activities[1].config.elseSteps.map(step => step.id), ['write_no']);
+        const nestedNoTargetIsTopLevel = runUntilNo.activities.some(activity => activity.id === 'write_no');
+        const noExecution = await executeWorkflow(runUntilNo, {
+            stopAfterActivityId: nestedNoTargetIsTopLevel ? 'write_no' : undefined
+        });
+        assert.strictEqual(noExecution.success, true, noExecution.error);
+        assert.strictEqual(fs.existsSync(runUntilYesPath), false);
+        assert.strictEqual(fs.existsSync(runUntilNoPath), true);
+    });
+
+    test('Preview execution caps rows before passing data to the next step', async () => {
+        const preview = createPreviewWorkflow({
+            name: 'Bounded source preview',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath, limitRows: 0 } }
+            ]
+        }, 'read');
+        const execution = await executeWorkflow(preview, { previewRowLimit: 2 });
+        assert.strictEqual(execution.success, true);
+        assert.strictEqual(execution.results.read.dataset.getRowCount(), 2);
+    });
+
+    test('Validate Data quality gate fails when invalid rows exceed its threshold', async () => {
+        const states = [];
+        const execution = await executeWorkflow({
+            name: 'Data quality gate',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'gate',
+                    type: 'validateData',
+                    config: {
+                        rules: '[{"column":"age","check":"min","value":30}]',
+                        mode: 'failOnInvalid',
+                        maxInvalidRows: 2
+                    }
+                },
+                { id: 'write', type: 'writeCsv', config: { filePath: outputCsvPath } }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'gate', port: 'input' } },
+                { id: 'e2', source: { nodeId: 'gate', port: 'output' }, target: { nodeId: 'write', port: 'input' } }
+            ]
+        }, {
+            onStateChange(activityId, state, stats, error) {
+                states.push({ activityId, state, stats, error });
+            }
+        });
+
+        assert.strictEqual(execution.success, false);
+        assert.match(execution.error, /3 invalid row\(s\)/);
+        const gateFailure = states.find(item => item.activityId === 'gate' && item.state === 'Failed');
+        assert.ok(gateFailure);
+        assert.strictEqual(gateFailure.stats.rowsInvalid, 3);
+    });
+
+    test('Validate Data quality gate passes when invalid rows equal its threshold', async () => {
+        const execution = await executeWorkflow({
+            name: 'Data quality gate threshold boundary',
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'gate',
+                    type: 'validateData',
+                    config: {
+                        rules: '[{"column":"age","check":"min","value":30}]',
+                        mode: 'failOnInvalid',
+                        maxInvalidRows: 3
+                    }
+                }
+            ],
+            edges: [
+                { id: 'e1', source: { nodeId: 'read', port: 'output' }, target: { nodeId: 'gate', port: 'input' } }
+            ]
+        });
+        assert.strictEqual(execution.success, true);
+        assert.strictEqual(execution.results.gate.dataset.getRowCount(), 5);
     });
 
     test('Validates nested ifElse and forEach blocks recursively', () => {
@@ -641,7 +876,7 @@ suite('Workflow Engine Test Suite', () => {
         assert.strictEqual(execution.success, true, `Execution failed: ${execution.error}`);
 
         const content = await fs.promises.readFile(reportPath, 'utf8');
-        // Max Check Date = 46240 = 2026-08-06 → max-2 = 20260804, max-1 = 20260805
+        // Max Check Date = 46240 = 2026-08-06 â†’ max-2 = 20260804, max-1 = 20260805
         assert.strictEqual(content, '20260804\t20260805');
     });
 
@@ -745,7 +980,7 @@ suite('Workflow Engine Test Suite', () => {
 
         const content = await fs.promises.readFile(reportPath, 'utf8');
         // Overall max across both files = 46241 = 2026-08-07
-        // → max-2 = 20260805, max-1 = 20260806
+        // â†’ max-2 = 20260805, max-1 = 20260806
         assert.strictEqual(content, '20260805\t20260806');
     });
 
@@ -763,7 +998,7 @@ suite('Workflow Engine Test Suite', () => {
             ]
         };
 
-        // Missing required parameter → error
+        // Missing required parameter â†’ error
         const missing = await executeWorkflow(JSON.parse(JSON.stringify(workflowDef)));
         assert.strictEqual(missing.success, false);
         assert.ok(missing.error.includes('Missing required parameter "inputPath"'), `Got: ${missing.error}`);
@@ -877,7 +1112,7 @@ suite('Workflow Engine Test Suite', () => {
         assert.strictEqual(unknown.success, false);
         assert.ok(unknown.error.includes('unknown parameter "bogus"'), `Got: ${unknown.error}`);
 
-        // Missing required parameter (no default) → sub-workflow errors cleanly
+        // Missing required parameter (no default) â†’ sub-workflow errors cleanly
         const missing = await executeWorkflow({
             name: 'Missing Param Caller',
             version: '1.0.0',
@@ -1354,7 +1589,7 @@ suite('Workflow Engine Test Suite', () => {
         const job = engine.addJob({
             id: 'next_job',
             name: 'Next Run',
-            schedule: '* * * * * *', // every second — recomputation is visible
+            schedule: '* * * * * *', // every second â€” recomputation is visible
             retryCount: 0,
             workflowDef: {
                 name: 'W',
@@ -1645,6 +1880,261 @@ suite('Workflow Engine Test Suite', () => {
 
         await fs.promises.unlink(rightJsonPath);
     });
+
+    // â”€â”€â”€ Connectors / graph engine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    const edge = (id, from, to, tgtPort = 'input', srcPort = 'output') => ({
+        id,
+        source: { nodeId: from, port: srcPort },
+        target: { nodeId: to, port: tgtPort }
+    });
+
+    test('Validation rejects unknown nodes, self-loops, cycles and over-connected inputs', () => {
+        const acts = [
+            { id: 'a', type: 'readCsv', config: { filePath: inputCsvPath } },
+            { id: 'b', type: 'limitRows', config: { count: 1 } },
+            { id: 'c', type: 'limitRows', config: { count: 1 } }
+        ];
+        const check = (edges) => validateWorkflow({ activities: acts, edges });
+
+        assert.strictEqual(check([edge('e1', 'a', 'b'), edge('e2', 'b', 'c')]).valid, true);
+        assert.match(check([edge('e1', 'a', 'ghost')]).error, /unknown activity "ghost"/);
+        assert.match(check([edge('e1', 'b', 'b')]).error, /to itself/);
+        assert.match(check([edge('e2', 'b', 'c'), edge('e3', 'c', 'b')]).error, /cycle/);
+        // limitRows accepts a single input; two connections are rejected with guidance
+        assert.match(check([edge('e1', 'a', 'c'), edge('e2', 'b', 'c')]).error, /at most 1/);
+        // only activities that declare a second input accept "input2"
+        assert.match(check([edge('e1', 'a', 'b', 'input2')]).error, /second input/);
+    });
+
+    test('unionDatasets stacks several connected inputs and joinDatasets reads a connected right input', async () => {
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'r1', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'r2', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'u', type: 'unionDatasets', config: { sourceColumn: 'src' } },
+                { id: 'lookup', type: 'selectColumns', config: { columns: 'name,salary' } },
+                { id: 'j', type: 'joinDatasets', config: { leftKey: 'name', joinType: 'inner', columnPrefix: 'r_' } }
+            ],
+            edges: [
+                edge('e1', 'r1', 'u'), edge('e2', 'r2', 'u'),
+                edge('e3', 'u', 'j'), edge('e4', 'r2', 'lookup'), edge('e5', 'lookup', 'j', 'input2')
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        const union = execution.results.u.dataset;
+        assert.strictEqual(union.getRowCount(), 10);
+        assert.deepStrictEqual([...new Set(union.rows.map(r => r.src))], [1, 2]);
+        const joined = execution.results.j.dataset;
+        assert.ok(joined.getColumns().includes('r_salary'), 'right input columns are joined');
+        assert.ok(joined.getRowCount() > 10, 'duplicate names fan out through the join');
+    });
+
+    test('stopOnError=false skips downstream nodes of a failed node but still runs independent branches', async () => {
+        const states = {};
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'bad', type: 'readCsv', config: { filePath: path.join(testDir, 'does_not_exist.csv') } },
+                { id: 'after_bad', type: 'limitRows', config: { count: 1 } },
+                { id: 'good', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'after_good', type: 'limitRows', config: { count: 2 } }
+            ],
+            edges: [edge('e1', 'bad', 'after_bad'), edge('e2', 'good', 'after_good')]
+        }, { stopOnError: false, onStateChange: (id, state) => { states[id] = state; } });
+
+        assert.strictEqual(execution.success, false);
+        assert.strictEqual(states.bad, 'Failed');
+        assert.strictEqual(states.after_bad, 'Skipped');
+        assert.strictEqual(states.after_good, 'Completed');
+        assert.strictEqual(execution.results.after_good.dataset.getRowCount(), 2);
+        assert.match(execution.error, /1 skipped: after_bad/);
+    });
+
+    test('onError "continue" passes the input through and records {{lastError}}', async () => {
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'risky', type: 'failWorkflow', onError: 'continue', config: { message: 'boom' } },
+                { id: 'tail', type: 'limitRows', config: { count: 3 } }
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        assert.strictEqual(execution.variables.lastError, 'boom');
+        assert.strictEqual(execution.variables.lastErrorActivity, 'risky');
+        assert.strictEqual(execution.results.tail.dataset.getRowCount(), 3);
+        assert.strictEqual(execution.ignoredErrors.length, 1);
+    });
+
+    test('ifElse flow expression picks a branch and the merged output feeds a following activity', async () => {
+        const run = async (threshold) => executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'count', type: 'setVariable', config: { variableName: 'n', sourceType: 'rowCount' } },
+                {
+                    id: 'branch',
+                    type: 'ifElse',
+                    config: {
+                        conditionType: 'expression',
+                        expression: `{{n}} > ${threshold}`,
+                        thenSteps: [{ id: 'then_limit', type: 'limitRows', config: { count: 2 } }],
+                        elseSteps: []
+                    }
+                },
+                { id: 'tag', type: 'addColumn', config: { columnName: 'flag', valueType: 'constant', value: 'x' } }
+            ],
+            edges: [
+                edge('e1', 'read', 'count'), edge('e2', 'count', 'branch'),
+                edge('e3', 'branch', 'then_limit', 'input', 'then'),
+                edge('e4', 'branch', 'tag')
+            ]
+        });
+        const taken = await run(3); // 5 rows > 3 â†’ THEN branch â†’ limited to 2
+        assert.strictEqual(taken.success, true, taken.error);
+        assert.strictEqual(taken.results.tag.dataset.getRowCount(), 2);
+        assert.strictEqual(taken.results.tag.dataset.rows[0].flag, 'x');
+        const skipped = await run(10); // 5 rows > 10 is false â†’ ELSE (empty) â†’ all rows kept
+        assert.strictEqual(skipped.results.tag.dataset.getRowCount(), 5);
+    });
+
+    test('examples/sales-report workflow validates and produces the documented reports', async () => {
+        const repoRoot = path.join(__dirname, '..');
+        const def = JSON.parse(await fs.promises.readFile(path.join(repoRoot, 'examples', 'sales-report', 'sales-report.vizflow'), 'utf8'));
+        assert.strictEqual(validateWorkflow(def).valid, true);
+
+        const outDir = path.join(testDir, 'sales-report-out');
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+        const execution = await executeWorkflow(def, {
+            resolvePath: (p) => (p.includes('/output/') ? path.join(outDir, 'nested', path.basename(p)) : path.join(repoRoot, p)),
+            initialVariables: { date: '2025-04-01' }
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        assert.strictEqual(execution.variables.orderCount, 22); // 25 rows - 2 cancelled - 1 duplicate
+
+        const region = (await fs.promises.readFile(path.join(outDir, 'nested', 'revenue_by_region_2025-04-01.csv'), 'utf8')).trim().split(/\r?\n/);
+        assert.strictEqual(region[0], 'region,sum_revenue,_groupCount');
+        assert.match(region[1], /^West,7547\.42,7$/);
+        assert.ok(region.some(l => l.startsWith('Unassigned,')), 'customer without a region is filled');
+        const top = (await fs.promises.readFile(path.join(outDir, 'nested', 'top5_customers_2025-04-01.csv'), 'utf8')).trim().split(/\r?\n/);
+        assert.strictEqual(top.length, 6);
+        assert.match(top[1], /^Proseware Ltd,3904\.92,/);
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+    });
+
+    test('examples/employee-changes workflow emits an old and a new row per changed employee', async () => {
+        const repoRoot = path.join(__dirname, '..');
+        const def = JSON.parse(await fs.promises.readFile(path.join(repoRoot, 'examples', 'employee-changes', 'employee-changes.vizflow'), 'utf8'));
+        assert.strictEqual(validateWorkflow(def).valid, true);
+
+        const outDir = path.join(testDir, 'employee-changes-out');
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+        const execution = await executeWorkflow(def, {
+            resolvePath: (p) => (p.includes('/output/') ? path.join(outDir, path.basename(p)) : path.join(repoRoot, p)),
+            initialVariables: { date: '2025-04-01' }
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+
+        const lines = (await fs.promises.readFile(path.join(outDir, 'employee_changes_2025-04-01.csv'), 'utf8')).trim().split(/\r?\n/);
+        assert.strictEqual(lines[0], 'employee_id,Source,ChangedValues,name,department,status,salary');
+        assert.strictEqual(lines.length, 11); // header + 5 changed employees x 2 rows
+        assert.strictEqual(lines[1], '1002,File A (Old),status,Bob Smith,Marketing,A,62000');
+        assert.strictEqual(lines[2], '1002,File B (New),status,Bob Smith,Marketing,I,62000');
+        assert.strictEqual(lines[5], '1004,File A (Old),department-salary,David Brown,Engineering,A,93000');
+        assert.ok(!lines.some(l => l.startsWith('1001,') || l.startsWith('1011,') || l.startsWith('1012,')), 'unchanged / unmatched employees are excluded');
+        await fs.promises.rm(outDir, { recursive: true, force: true });
+    });
+
+
+
+
+    test('ifElse flow expression only runs the branch that was taken (guard with failWorkflow)', async () => {
+        const run = (threshold) => executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                {
+                    id: 'guard',
+                    type: 'ifElse',
+                    config: {
+                        conditionType: 'expression',
+                        expression: `rowCount > ${threshold}`,
+                        thenSteps: [],
+                        elseSteps: [{ id: 'stop', type: 'failWorkflow', config: { message: 'too few rows' } }]
+                    }
+                },
+                { id: 'after', type: 'limitRows', config: { count: 2 } }
+            ],
+            edges: [edge('e1', 'read', 'guard'), edge('e2', 'guard', 'after')]
+        });
+        const ok = await run(0);
+        assert.strictEqual(ok.success, true, ok.error);
+        assert.strictEqual(ok.results.after.dataset.getRowCount(), 2);
+        const blocked = await run(100);
+        assert.strictEqual(blocked.success, false);
+        assert.match(blocked.error, /too few rows/);
+    });
+
+
+    // â”€â”€â”€ New everyday activities â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+    test('column and row tools: rename, drop, add, fill, limit', async () => {
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'read', type: 'readCsv', config: { filePath: inputCsvPath } },
+                { id: 'rename', type: 'renameColumns', config: { mapping: 'name=Name\nsalary=Pay' } },
+                { id: 'drop', type: 'dropColumns', config: { columns: 'age' } },
+                { id: 'calc', type: 'addColumn', config: { columnName: 'Bonus', valueType: 'expression', expression: 'row.Pay * 0.1' } },
+                { id: 'num', type: 'addColumn', config: { columnName: 'n', valueType: 'rowNumber' } },
+                { id: 'copy', type: 'addColumn', config: { columnName: 'Pay2', valueType: 'copyColumn', sourceColumn: 'Pay' } },
+                { id: 'blank', type: 'addColumn', config: { columnName: 'note', valueType: 'constant', value: '' } },
+                { id: 'fill', type: 'fillNulls', config: { fillValue: 'n/a', columns: 'note' } },
+                { id: 'limit', type: 'limitRows', config: { count: 2, from: 'bottom' } }
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        const ds = execution.results.limit.dataset;
+        assert.deepStrictEqual(ds.getColumns(), ['id', 'Name', 'Pay', 'Bonus', 'n', 'Pay2', 'note']);
+        assert.strictEqual(ds.getRowCount(), 2);
+        assert.strictEqual(ds.rows[1].Name, 'Eve');
+        assert.strictEqual(ds.rows[1].n, 5);
+        assert.strictEqual(ds.rows[1].note, 'n/a');
+        assert.strictEqual(Number(ds.rows[1].Bonus), 4500);
+    });
+
+    test('readText, readJson and fileOperation replace common PowerShell file steps', async () => {
+        const dir = path.join(testDir, 'fileops');
+        await fs.promises.rm(dir, { recursive: true, force: true });
+        await fs.promises.mkdir(dir, { recursive: true });
+        await fs.promises.writeFile(path.join(dir, 'a.txt'), 'one\n\ntwo\r\nthree\n', 'utf8');
+        await fs.promises.writeFile(path.join(dir, 'd.json'), JSON.stringify({ data: { items: [{ k: 1 }, { k: 2, z: 'q' }] } }), 'utf8');
+
+        const execution = await executeWorkflow({
+            activities: [
+                { id: 'mk', type: 'fileOperation', config: { operation: 'createFolder', sourcePath: path.join(dir, 'out', 'deep') } },
+                { id: 'cp', type: 'fileOperation', config: { operation: 'copy', sourcePath: path.join(dir, 'a.txt'), destinationPath: path.join(dir, 'out', 'b.txt') } },
+                { id: 'mv', type: 'fileOperation', config: { operation: 'move', sourcePath: path.join(dir, 'out', 'b.txt'), destinationPath: path.join(dir, 'out', 'c.txt') } },
+                { id: 'ex', type: 'fileOperation', config: { operation: 'exists', sourcePath: path.join(dir, 'out', 'c.txt'), variableName: 'hasC' } },
+                { id: 'rt', type: 'readText', config: { filePath: path.join(dir, 'out', 'c.txt'), variableName: 'whole' } },
+                { id: 'rj', type: 'readJson', config: { filePath: path.join(dir, 'd.json'), dataPath: 'data.items' } },
+                { id: 'rm', type: 'fileOperation', config: { operation: 'delete', sourcePath: path.join(dir, 'out') } },
+                { id: 'ex2', type: 'fileOperation', config: { operation: 'exists', sourcePath: path.join(dir, 'out'), variableName: 'hasOut' } }
+            ]
+        });
+        assert.strictEqual(execution.success, true, execution.error);
+        assert.strictEqual(execution.variables.hasC, true);
+        assert.strictEqual(execution.variables.hasOut, false);
+        assert.deepStrictEqual(execution.results.rt.dataset.rows.map(r => r.line), ['one', 'two', 'three']);
+        assert.ok(execution.variables.whole.includes('three'));
+        assert.deepStrictEqual(execution.results.rj.dataset.getColumns(), ['k', 'z']);
+        assert.strictEqual(execution.results.rj.dataset.getRowCount(), 2);
+
+        // Copy refuses to clobber an existing destination unless overwrite is set
+        const clobber = await executeWorkflow({
+            activities: [{ id: 'cp2', type: 'fileOperation', config: { operation: 'copy', sourcePath: path.join(dir, 'a.txt'), destinationPath: path.join(dir, 'd.json') } }]
+        });
+        assert.strictEqual(clobber.success, false);
+        assert.match(clobber.error, /already exists/);
+        await fs.promises.rm(dir, { recursive: true, force: true });
+    });
+
 
     test('AI context artifacts (catalog + schema) match the live activity registry', async () => {
         const gen = require('../scripts/generate-ai-context');

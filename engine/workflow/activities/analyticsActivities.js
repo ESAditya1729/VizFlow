@@ -729,9 +729,18 @@ analyticsActivities.push({
             defaultValue: 'annotate',
             options: [
                 { label: 'Annotate Rows', value: 'annotate' },
-                { label: 'Filter Invalid Rows', value: 'filterInvalid' }
+                { label: 'Filter Invalid Rows', value: 'filterInvalid' },
+                { label: 'Fail Workflow on Invalid Rows', value: 'failOnInvalid' }
             ],
-            description: '"annotate" keeps every row and adds __validation_status / __validation_errors; "filterInvalid" removes failed rows (default: annotate)'
+            description: '"annotate" keeps every row and adds validation columns; "filterInvalid" removes failed rows; "failOnInvalid" stops the workflow when invalid rows exceed the allowed maximum.'
+        },
+        {
+            name: 'maxInvalidRows',
+            label: 'Maximum Invalid Rows',
+            type: 'number',
+            required: false,
+            defaultValue: 0,
+            description: 'Used with failOnInvalid. The workflow fails when invalid rows exceed this count.'
         }
     ],
     async execute(config, context, inputDataset) {
@@ -740,6 +749,13 @@ analyticsActivities.push({
         }
 
         const { mode = 'annotate' } = config;
+        if (!['annotate', 'filterInvalid', 'failOnInvalid'].includes(mode)) {
+            throw new Error(`ValidateData: unsupported mode "${mode}"`);
+        }
+        const maxInvalidRows = Number(config.maxInvalidRows === undefined ? 0 : config.maxInvalidRows);
+        if (!Number.isInteger(maxInvalidRows) || maxInvalidRows < 0) {
+            throw new Error('ValidateData: "maxInvalidRows" must be a non-negative integer');
+        }
         validateConfig(config, ['rules'], 'ValidateData');
 
         const rules = parseValidationRules(config.rules);
@@ -795,14 +811,16 @@ analyticsActivities.push({
             if (mode === 'filterInvalid' && status === 'invalid') continue;
 
             const out = { ...row };
-            if (mode === 'annotate') {
+            if (mode === 'annotate' || mode === 'failOnInvalid') {
                 out.__validation_status = status;
                 out.__validation_errors = errors.join('; ');
             }
             outputRows.push(out);
         }
 
-        const outputColumns = mode === 'annotate' ? [...baseColumns, ...annotationColumns] : baseColumns;
+        const outputColumns = mode === 'annotate' || mode === 'failOnInvalid'
+            ? [...baseColumns, ...annotationColumns]
+            : baseColumns;
         const outputDataset = new Dataset(outputRows, outputColumns);
 
         if (context && context.setActivityStats) {
@@ -818,6 +836,13 @@ analyticsActivities.push({
                     failed: ruleTallies[r].failed
                 }))
             });
+        }
+
+        if (mode === 'failOnInvalid' && rowsInvalid > maxInvalidRows) {
+            throw new Error(
+                `Data quality gate failed: ${rowsInvalid} invalid row(s) found; ` +
+                `the allowed maximum is ${maxInvalidRows}.`
+            );
         }
 
         return outputDataset;

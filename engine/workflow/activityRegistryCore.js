@@ -236,6 +236,12 @@ function getActivities(options = {}) {
             configRequirements: act.configRequirements || []
         };
         
+        // Optional graph-shape hints used by the editor and engine validation:
+        // maxInputs = max edges into the "input" port (default 1),
+        // secondInput = activity also exposes an "input2" port.
+        if (act.maxInputs !== undefined) result.maxInputs = act.maxInputs;
+        if (act.secondInput) result.secondInput = true;
+
         if (includeExecute) {
             result.execute = act.execute;
         }

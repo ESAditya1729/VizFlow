@@ -106,15 +106,23 @@ not a complete workflow):
 |---|---|
 | `id` | Unique, nonempty edge ID; use an `edge_` prefix to distinguish it from node IDs. |
 | `source.nodeId` | Exact upstream activity **ID**, not its type, display label, array index, or filename. |
-| `source.port` | `"output"` for an ordinary node; `"then"` or `"else"` for an `ifElse` branch. |
+| `source.port` | `"output"` for an ordinary node. For `ifElse`: `"then"` / `"else"` feed the branch steps, and `"output"` is the **Merge** port that continues after both branches. |
 | `target.nodeId` | Exact downstream activity ID in the same canvas scope. |
-| `target.port` | `"input"`. Never connect input→input or output→output. |
+| `target.port` | `"input"` normally. `"input2"` is the right-hand input of `joinDatasets` only. Never connect input→input or output→output. |
 | `label` | Optional descriptive text; it does not implement routing or a condition. |
 
 In the visual Builder, drag from the upstream node's **right-side output circle**
-to the downstream node's **left-side input circle**. `ifElse` instead exposes
-**Yes** (`then`) and **No** (`else`) circles on its right. The saved JSON must
-represent those same connections.
+to the downstream node's **left-side input circle** (dropping on the node body
+also connects, and a drop near a port snaps to it). `ifElse` exposes **Yes**
+(`then`), **No** (`else`) and **Merge** (`output`) circles on its right.
+`joinDatasets` has two input circles on its left (**Left** `input`, **Right**
+`input2`). The saved JSON must represent those same connections.
+
+Optional workflow/node metadata the Builder writes and the engine accepts:
+a root `layout` object (`{ "<nodeId>": { "x": 0, "y": 0 } }`, positions only, no
+effect on execution) and a per-activity `"onError": "continue"` (the failed
+step passes its input through and sets `{{lastError}}` / `{{lastErrorActivity}}`
+instead of stopping the run; the default is to stop).
 
 ### Connect the entire chain, not just one pair
 
@@ -150,9 +158,12 @@ root `edges` (see §11.3):
   uses the nested step arrays. Edges alone do not define conditional execution.
 - The Builder can synthesize branch edges from the arrays on load, but generated
   workflows should include them explicitly rather than depend on that repair.
-- Do not invent `true`/`false` port strings or a generic visible `ifElse.output`
-  circle: the current node exposes only `then`/`else`. Those branch ports are
-  implemented by the Builder but missing from the generated schema (§12).
+- Do not invent `true`/`false` port strings. The valid `ifElse` source ports are
+  `then`, `else` and `output` (Merge). To continue after the branches, connect
+  `ifElse.output` to the next top-level activity; it receives the merged dataset.
+  In `conditionType: "expression"` mode only the taken branch runs (§7).
+- Edges from a branch child to a node **outside** the branch are ignored by the
+  engine; route through the `ifElse` Merge port instead.
 
 **`forEach` / `forEachFile`:** their children currently stay inside `config.steps`
 and are **not separate main-canvas nodes**. Connect the previous top-level
@@ -170,17 +181,27 @@ do not draw a parent edge directly to a node inside the child file (§11.4).
 ### Runtime routing is not just visual layout
 
 With nonempty `edges`, the engine topologically orders top-level activities.
-Each node receives the dataset from the **first incoming edge** in the edge
-array; a root receives no dataset. Execution is sequential, not parallel.
-Disconnected top-level nodes still execute, but do not inherit the preceding
-array element's data. An incomplete edge list disables the implicit chain.
+Each node receives the dataset of the activity connected to its input; a root
+receives no dataset. Execution is sequential, not parallel. Disconnected
+top-level nodes still execute, but do not inherit the preceding array element's
+data. An incomplete edge list disables the implicit chain.
 
-There is no automatic multi-input join or merge at a junction. Do not connect
-both branch tails to one input and claim that combines their results; nested
-`ifElse` performs its own merge. Any post-branch continuation needs separate
-review against current Builder serialization, not a fabricated connector or
-merge node. Use `joinDatasets` for a supported file lookup, not a second input
-edge. Keep at most one incoming dataset edge per top-level node.
+**Fan-out is allowed** (one output can feed several downstream nodes, as in
+`examples/sales-report`). **Fan-in is restricted by design** and checked by
+`validateWorkflow` before a run:
+
+| Target | Incoming connections allowed |
+|---|---|
+| Most activities | exactly **one** on `input` |
+| `unionDatasets` | up to **16** on `input` (rows are stacked; set `sourceColumn` to record the origin) |
+| `joinDatasets` | one on `input` (left) **plus one** on `input2` (right); or leave `input2` empty and set `rightFilePath` |
+
+Anything else (a second edge into a single-input node, an `input2` edge on an
+activity without a second port, a self-loop, a cycle, or an unknown node ID) is
+rejected with a message naming the node. Merge parallel data with
+`unionDatasets` or `joinDatasets`, never by wiring two parents into one input.
+With `stopOnError: false`, activities downstream of a failed node are reported
+as **Skipped** instead of running on empty input.
 
 Without edges (or with `edges: []`), the engine falls back to array order, with
 the first activity receiving no dataset and later activities receiving their
@@ -216,9 +237,9 @@ selection guide, not a duplicate field reference.
 | Write results | `writeCsv`, `writeJson`, `writeExcel`, `writeText`, `appendText`, `exportMultiple` | Writers generally pass input through, so successive writers can export the same data. |
 | Branch/repeat/reuse | `ifElse`, `forEach`, `forEachFile`, `callWorkflow` | Read §7–§8; these are not generic programming-language control constructs. |
 | Runtime values/delay/scripts | `setVariable`, `wait`, `execPowerShell` | Variable/script/delay steps pass input through; a parsed script result is not automatically a new dataset. |
-| XML mapping | `readXml`, `writeXml`, `xmlTransform` | Engine-supported but currently disabled as “Coming soon” in the Builder palette; read §10. |
+| XML mapping | `readXml`, `writeXml`, `xmlTransform` | Engine and Builder-supported. Use the catalog's `mapping` field and read §10 for XML mapping rules. |
 
-There is no registered `readJson`, `writeSql`, `writeMongo`, generic `script`,
+There is no registered `writeSql`, `writeMongo`, generic `script`,
 `mergeDatasets`, or incoming-webhook-trigger activity. Do not invent one to
 satisfy a request. Explain unsupported requirements and use a supported pattern
 only when it actually meets the requested behavior.

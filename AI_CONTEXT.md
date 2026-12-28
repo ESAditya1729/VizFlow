@@ -48,7 +48,30 @@ Top-level keys (schema: `docs/workflow-schema.json`):
 | `version` | string | no | Workflow version |
 | `description` | string | no | Free text |
 | `parameters` | array | no | Workflow-level parameters, injected as variables |
-| `activities` | array | **yes** | 1+ activity nodes; executed in order |
+| `activities` | array | **yes** | 1+ activity nodes; executed in order, or by `edges` when present |
+| `edges` | array | no | Connections between activities. When present they define order **and data flow** (see "Connections" below) |
+| `layout` | object | no | Editor-only canvas positions `{ "<id>": {"x":0,"y":0} }`; ignored by the engine |
+
+### Connections (`edges`)
+
+```json
+{ "id": "e1", "source": {"nodeId": "a", "port": "output"}, "target": {"nodeId": "b", "port": "input"} }
+```
+
+- An activity runs after everything connected to its input and receives that
+  activity's dataset. With no `edges`, activities run in array order.
+- A target accepts **one** incoming connection unless it declares more
+  (`unionDatasets` accepts many). `joinDatasets` has a second port `input2`
+  (the right-hand dataset). More connections than allowed, self-loops, cycles and
+  unknown ids fail validation.
+- `ifElse` ports: `then`, `else` (branches) and `output` (**Merge**: continue
+  after the branches). Branch activities live in `thenSteps` / `elseSteps`; edges
+  from `then`/`else` to them are informational.
+- Per-activity `"onError": "continue"` keeps the workflow going when that step
+  fails: the input dataset passes through and `{{lastError}}` /
+  `{{lastErrorActivity}}` are set.
+- With `stopOnError: false`, activities downstream of a failed one are reported
+  as **Skipped** instead of running on empty input.
 
 ## 3. Activity node
 
@@ -164,6 +187,14 @@ Rules:
 
 - `config`: `column` + `operator` (select) + optional `value`/`caseSensitive`,
   plus nested `thenSteps` and `elseSteps` (arrays of activity nodes).
+- Flow-level mode: `conditionType: "expression"` + `expression` such as
+  `rowCount > 0 && {{fileExists}}` sends the **whole dataset** down one branch.
+  `{{variables}}` become JS literals (strings are quoted); `rowCount`, `columns`
+  and `vars` are available.
+- Replacing PowerShell: use `fileOperation` (copy/move/delete/createFolder/exists),
+  `readText`, `readJson`, `renameColumns`, `dropColumns`, `addColumn`,
+  `fillNulls`, `limitRows`, `unionDatasets`, and `failWorkflow` (inside a branch)
+  instead of `execPowerShell` for common tasks.
 
 ### `multiTransform` — batch of transform operations
 
@@ -184,7 +215,7 @@ Rules:
 ### `setVariable`
 
 - `config`: `variableName` (required), `sourceType` (required: `static`/`column`/
-  `expression`/`variable`/`jsonPath`), plus the matching source field
+  `expression`/`variable`/`jsonPath`/`rowCount`/`columnCount`/`columnNames`), plus the matching source field
   (`value`, `column`, `expression`, `sourceVariable`, `jsonPath`), optional
   `rowIndex` (default 0) and `defaultValue`.
 
@@ -371,10 +402,9 @@ step and what the final output is:
 
 ## 15. XML activities (`readXml` / `writeXml` / `xmlTransform`)
 
-> **Status:** functional in the engine, but marked "Coming soon" and disabled
-> in the Workflow Builder's activity palette pending a fuller release in v3
-> (visual mapper UX needs more polish). Do not suggest adding these via the
-> palette; a hand-authored `.vizflow` JSON using them still runs correctly.
+> **Status:** `readXml`, `writeXml`, and `xmlTransform` are registered and
+> available in the Workflow Builder and Visual Mapper. Use the live catalog
+> for their exact config fields and mapping shape.
 
 Three activities bridge XML with the tabular `Dataset` model used everywhere
 else, backed by a small dependency-free engine in `engine/xml/` (custom

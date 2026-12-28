@@ -5,7 +5,16 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
 ### Added
+- **Workflow preflight and quality gates**: check workflows before running, preview safe upstream paths, and fail `validateData` runs when invalid rows exceed a configurable threshold.
+- **Workflow step execution and reuse**: run through a selected top-level or nested branch/loop activity; use starter templates, typed run-time parameters, and workspace-local saved parameter sets.
+- **Data preview improvements**: workflow node data-preview dialogs support wide tables, horizontal and vertical scrolling, sticky headers, ellipsis tooltips, null markers, and a clear row-count summary.
+- **Workflow Builder connectors**: ports have larger hit areas and snap to the nearest compatible port (or the node under the cursor); invalid drops (cycles, wrong direction) are previewed in red; a single-input target replaces its existing connection; edges are easy to click, show a delete (×) button on hover, and are colored by run state (done / running / failed / skipped). `ifElse` gains a **Merge** output so a flow can continue after both branches, and `joinDatasets` gains a right-hand `input2` port fed by another activity. Node positions are now saved with the workflow (`layout`).
+- **Engine graph rules**: `validateWorkflow` rejects unknown edge endpoints, self-loops, cycles and over-connected inputs with clear messages; fan-in is supported where an activity declares it (`maxInputs`, `secondInput`). With `stopOnError: false`, downstream activities of a failed one are now **Skipped**. New per-activity `onError: "continue"` (exposes `{{lastError}}`), and the activity timeout timer is now cleared.
+- **New activities to reduce PowerShell use**: `fileOperation` (copy / move / delete / create folder / exists), `readText`, `readJson`, `renameColumns`, `dropColumns`, `addColumn`, `fillNulls`, `limitRows`, `unionDatasets`, `failWorkflow`. `joinDatasets` can join against a connected activity; `ifElse` supports a flow-level `expression` condition; `setVariable` supports `rowCount`, `columnCount` and `columnNames`.
+- **Sample workflow** (examples/sales-report): a CSV pipeline that cleans orders, joins customers, guards against empty data and writes two reports. Covered by a regression test.
 - **CSV comparison rows mode**: compare records by one or more key columns and report added / removed / changed / unchanged rows, composite keys, duplicate-key counts, and per-column changes.
 - **CSV comparison normalization + input controls**: trim, case-insensitive, empty-as-null, numeric and date equivalence, plus encoding (auto BOM / UTF-8 / UTF-16LE / UTF-16BE / Latin-1) and delimiter overrides.
 - **CSV comparison exports**: CSV/JSON/Markdown reports with metadata, source-row links, and remembered comparison configuration.
@@ -27,6 +36,10 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 - **`soapRequest` activity** (Integration): calls a SOAP web service — SOAP 1.1 / 1.2 envelopes, operation/namespace wrapping, `SOAPAction` handling, basic/bearer auth — and returns the raw XML response as a dataset row.
 
 ### Changed
+- **Write activities create missing output folders**: writeCsv and the other writers no longer fail with \
+ot writable\ when the output folder does not exist yet.
+- **ifElse flow expression runs only the branch taken**: the other branch's steps (e.g. a Fail Workflow guard) are no longer executed.
+- **Workflow Builder node cards redesigned**: category accent and tinted header, one-line configuration summary, live status line (rows / time / error), status rings, "continues on error" badge, category-colored minimap, and an "If this step fails" setting in the config panel.
 - **RBQL templates rewritten**: replaced misleading examples with verified filter, aggregate, join, dedupe, update, and preview queries; renamed labels to describe what each query actually does.
 - **RBQL `UPDATE` clarity**: the Query Console now states that UPDATE queries preview changed rows only and never modify source files.
 - **RBQL join parsing**: join files use their own header state, with positional aliases used when the primary and join files disagree.
@@ -122,9 +135,3 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 
 ---
-
-How to release
-1. Move changes from `Unreleased` to a new version heading (e.g., `## [0.0.2] - 2026-08-15`).
-2. Update `package.json` version.
-3. Tag the release: `git tag -a v0.0.2 -m "Release v0.0.2"` and push tags.
-4. Update this CHANGELOG.md with details of the release.

@@ -18,6 +18,7 @@
   const DEFAULT_WORKFLOW_NAME = 'My Workflow';
   const MAX_LOG_ENTRIES = 500;
   const PROGRESS_ANIMATION_DURATION = 300;
+  const PREVIEW_ROW_LIMIT = 200;
 
   // XML activities are built and functional under the hood, but the visual
   // mapper UX needs more polish before release — hidden behind this flag
@@ -65,8 +66,14 @@
   let currentActivityFilter = null;
   let logLevelFilter = 'all';
   let isLogCollapsed = false;
-  /** @type {Array<{name:string, label:string, type:string, required:boolean, defaultValue:string}>} */
+  /** @type {Array<{name:string, label:string, type:string, required:boolean, defaultValue:string, sensitive:boolean}>} */
   let workflowParameters = [];
+  let workflowTemplates = [];
+  let preflightRunRequested = false;
+  let pendingPreflightWorkflow = null;
+  let pendingRunUntilActivityId = null;
+  let runParameterModal = null;
+  let currentParameterSets = [];
 
   /** Map of dynamic-option requestId → populate(options) callbacks */
   const dynamicRequests = new Map();
@@ -100,6 +107,9 @@
   const runTimer = $('runTimer');
 
   const btnRun = $('btnRun');
+  const btnCheck = $('btnCheck');
+  const btnTemplates = $('btnTemplates');
+  const btnEmptyTemplates = $('btnEmptyTemplates');
   const btnStop = $('btnStop');
   const btnNew = $('btnNew');
   const btnOpen = $('btnOpen');
@@ -180,19 +190,49 @@
   const DAG_NODE_HEIGHT = 80;
   const DAG_PORT_RADIUS = 6;
 
+  /** Radius of the invisible grab area around each port, and the snap distance for drops. */
+  const DAG_PORT_HIT_RADIUS = 14;
+  const DAG_SNAP_DISTANCE = 36;
+
+  function dagPortIsInput(port) {
+    return port === 'input' || port === 'input2';
+  }
+
+  /**
+   * Ports of a node: { port, dir: 'input'|'output', y, label }.
+   * - Every node has an input (activities with a second input, e.g. Join, get "input2").
+   * - ifElse has Yes / No branch outputs plus a Merge output that continues after the branches.
+   */
+  function dagGetPorts(node) {
+    const act = node ? activities.find(a => a.type === node.type) : null;
+    const h = DAG_NODE_HEIGHT;
+    const ports = [];
+    if (act && act.secondInput) {
+      ports.push({ port: 'input', dir: 'input', y: 28, label: 'Left' });
+      ports.push({ port: 'input2', dir: 'input', y: h - 28, label: 'Right' });
+    } else {
+      ports.push({ port: 'input', dir: 'input', y: h / 2, label: '' });
+    }
+    if (node && node.type === 'ifElse') {
+      ports.push({ port: 'then', dir: 'output', y: 20, label: 'Yes' });
+      ports.push({ port: 'else', dir: 'output', y: 40, label: 'No' });
+      ports.push({ port: 'output', dir: 'output', y: 60, label: 'Merge' });
+    } else {
+      ports.push({ port: 'output', dir: 'output', y: h / 2, label: '' });
+    }
+    return ports;
+  }
+
   /** Get the absolute canvas position of a port on a node. */
   function dagGetPortPosition(nodeId, port) {
     const node = dagNodes.get(nodeId);
     if (!node) return { x: 0, y: 0 };
-    const x = node.position.x;
-    const y = node.position.y;
-    switch (port) {
-      case 'then':  return { x: x + DAG_NODE_WIDTH, y: y + 25 };
-      case 'else':  return { x: x + DAG_NODE_WIDTH, y: y + DAG_NODE_HEIGHT - 25 };
-      case 'output': return { x: x + DAG_NODE_WIDTH, y: y + DAG_NODE_HEIGHT / 2 };
-      case 'input':  return { x: x, y: y + DAG_NODE_HEIGHT / 2 };
-      default:       return { x: x + DAG_NODE_WIDTH, y: y + DAG_NODE_HEIGHT / 2 };
-    }
+    const def = dagGetPorts(node).find(p => p.port === port);
+    if (!def) return { x: node.position.x + DAG_NODE_WIDTH, y: node.position.y + DAG_NODE_HEIGHT / 2 };
+    return {
+      x: node.position.x + (def.dir === 'input' ? 0 : DAG_NODE_WIDTH),
+      y: node.position.y + def.y
+    };
   }
 
   // ─── CATEGORY METADATA ──────────────────────────────────────────────────────
@@ -268,37 +308,54 @@
     const out = { id: s.id, type: s.type, config: cfg };
     if (s.displayName) out.displayName = s.displayName;
     if (s.notes) out.notes = s.notes;
+    if (s.onError === 'continue') out.onError = 'continue';
     return out;
   }
 
-  /**
-   * BFS from a given node+port to collect all downstream node IDs.
-   * Stops when a node has no outgoing edges from the given context.
-   */
-  function dagCollectBranch(startNodeId, startPort) {
-    const visited = new Set();
-    const queue = [];
-    // Find the first edge from the start port
-    for (const edge of dagEdges.values()) {
-      if (edge.source.nodeId === startNodeId && edge.source.port === startPort) {
-        queue.push(edge.target.nodeId);
-      }
-    }
+  /** All node ids reachable (downstream) from the given start ids via any edge. */
+  function dagReachableFrom(startIds) {
+    const seen = new Set();
+    const queue = [...startIds];
     while (queue.length > 0) {
       const nid = queue.shift();
-      if (visited.has(nid)) continue;
-      visited.add(nid);
-      // Follow any output edge from this node (port can be 'output', 'then', 'else')
+      if (seen.has(nid)) continue;
+      seen.add(nid);
       for (const edge of dagEdges.values()) {
-        if (edge.source.nodeId === nid && !visited.has(edge.target.nodeId)) {
-          // Stop at merge points: a node with incoming edges from outside this branch
-          // (i.e. from a node NOT already in visited) is a merge point — include it
-          // only if it hasn't been visited yet from another path within this branch.
+        if (edge.source.nodeId === nid && !seen.has(edge.target.nodeId)) queue.push(edge.target.nodeId);
+      }
+    }
+    return seen;
+  }
+
+  /**
+   * Collect the node ids that belong to an ifElse branch (downstream of its
+   * "then" / "else" port). Everything reachable from the ifElse "output" (merge)
+   * port is NOT part of a branch: it runs after the branches, on the merged result.
+   */
+  function dagCollectBranch(startNodeId, startPort) {
+    const afterIds = new Set();
+    for (const edge of dagEdges.values()) {
+      if (edge.source.nodeId === startNodeId && edge.source.port === 'output') afterIds.add(edge.target.nodeId);
+    }
+    const after = dagReachableFrom(afterIds);
+
+    const starts = [];
+    for (const edge of dagEdges.values()) {
+      if (edge.source.nodeId === startNodeId && edge.source.port === startPort) starts.push(edge.target.nodeId);
+    }
+    const branch = new Set();
+    const queue = starts.filter((id) => !after.has(id));
+    while (queue.length > 0) {
+      const nid = queue.shift();
+      if (branch.has(nid) || nid === startNodeId) continue;
+      branch.add(nid);
+      for (const edge of dagEdges.values()) {
+        if (edge.source.nodeId === nid && !branch.has(edge.target.nodeId) && !after.has(edge.target.nodeId)) {
           queue.push(edge.target.nodeId);
         }
       }
     }
-    return visited;
+    return branch;
   }
 
   function buildWorkflowDef() {
@@ -316,7 +373,9 @@
     const branchNodeIds = new Set();
     const ifElseBranches = new Map(); // nodeId → { thenIds, elseIds }
 
-    for (const step of steps) {
+    // Always derive from the live canvas nodes (undo/redo replaces node objects)
+    const allSteps = Array.from(dagNodes.values());
+    for (const step of allSteps) {
       if (step.type === 'ifElse') {
         const thenIds = dagCollectBranch(step.id, 'then');
         const elseIds = dagCollectBranch(step.id, 'else');
@@ -358,7 +417,7 @@
 
     // Build top-level steps: exclude branch nodes, populate ifElse thenSteps/elseSteps
     const topLevelSteps = [];
-    for (const step of steps) {
+    for (const step of allSteps) {
       if (branchNodeIds.has(step.id)) continue;
       if (step.type === 'ifElse' && ifElseBranches.has(step.id)) {
         const { thenIds, elseIds } = ifElseBranches.get(step.id);
@@ -368,19 +427,31 @@
         const out = { id: step.id, type: step.type, config: cfg };
         if (step.displayName) out.displayName = step.displayName;
         if (step.notes) out.notes = step.notes;
+        if (step.onError === 'continue') out.onError = 'continue';
         topLevelSteps.push(out);
       } else {
         topLevelSteps.push(serializeStep(step));
       }
     }
 
+    // Canvas positions (editor-only) so the layout survives save/reload
+    const layout = {};
+    for (const node of dagNodes.values()) {
+      layout[node.id] = { x: Math.round(node.position.x), y: Math.round(node.position.y) };
+    }
+
     return {
       name: workflowName.value.trim() || DEFAULT_WORKFLOW_NAME,
       version: '1.0.0',
       createdAt: new Date().toISOString(),
-      parameters: workflowParameters.length ? workflowParameters.map(p => ({ ...p })) : undefined,
+      parameters: workflowParameters.length ? workflowParameters.map(p => {
+        const parameter = { ...p };
+        if (parameter.sensitive) delete parameter.defaultValue;
+        return parameter;
+      }) : undefined,
       activities: topLevelSteps,
-      edges: edges.length > 0 ? edges : undefined
+      edges: edges.length > 0 ? edges : undefined,
+      layout: dagNodes.size > 0 ? layout : undefined
     };
   }
 
@@ -407,7 +478,8 @@
         config: cfg, 
         displayName: a.displayName || '',
         notes: a.notes || '',
-        collapsed: false, 
+        onError: a.onError === 'continue' ? 'continue' : 'stop',
+        collapsed: false,
         status: 'Pending', 
         stats: {}, 
         error: null 
@@ -495,6 +567,7 @@
         type: step.type,
         displayName: step.displayName || (act ? act.displayName : step.type),
         notes: step.notes || '',
+        onError: step.onError === 'continue' ? 'continue' : 'stop',
         position: { x: nodeIndex * nodeSpacing, y: 100 },
         config: step.config,
         status: step.status || 'Pending',
@@ -551,8 +624,17 @@
       }
     }
 
-    // Auto-layout the nodes
-    if (dagNodes.size > 0) {
+    // Restore saved positions when every node has one; otherwise auto-layout
+    const savedLayout = def.layout && typeof def.layout === 'object' ? def.layout : null;
+    const hasFullLayout = savedLayout && dagNodes.size > 0 &&
+      Array.from(dagNodes.keys()).every((id) => savedLayout[id] && Number.isFinite(savedLayout[id].x) && Number.isFinite(savedLayout[id].y));
+    if (hasFullLayout) {
+      for (const node of dagNodes.values()) {
+        node.position = { x: savedLayout[node.id].x, y: savedLayout[node.id].y };
+      }
+      dagRenderAll();
+      dagFitToView();
+    } else if (dagNodes.size > 0) {
       dagAutoLayout();
     } else {
       dagRenderAll();
@@ -581,14 +663,40 @@
 
   // ─── LOGGING ─────────────────────────────────────────────────────────────────
 
-  function logLine(text, level = 'info') {
-    // Check filter
-    if (logLevelFilter !== 'all' && level !== logLevelFilter) return;
+  function logLine(text, level = 'info', detail = '') {
+    const normalizedLevel = level === 'warn' ? 'warning' : level;
+    const symbols = { info: '·', success: '✓', warning: '!', error: '×' };
+    const shouldScroll = logPanel.scrollHeight - logPanel.scrollTop - logPanel.clientHeight < 24;
 
     const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
     const line = document.createElement('div');
-    line.className = `log-line ${level}`;
-    line.innerHTML = `<span class="log-ts">${ts}</span>${esc(text)}`;
+    line.className = `log-line ${normalizedLevel}`;
+    line.dataset.level = normalizedLevel;
+
+    const marker = document.createElement('span');
+    marker.className = 'log-marker';
+    marker.setAttribute('aria-hidden', 'true');
+    marker.textContent = symbols[normalizedLevel] || symbols.info;
+
+    const timestamp = document.createElement('time');
+    timestamp.className = 'log-ts';
+    timestamp.textContent = ts;
+
+    const copy = document.createElement('span');
+    copy.className = 'log-copy';
+    const message = document.createElement('span');
+    message.className = 'log-message';
+    message.textContent = text;
+    copy.appendChild(message);
+    if (detail) {
+      const detailEl = document.createElement('span');
+      detailEl.className = 'log-detail';
+      detailEl.textContent = detail;
+      copy.appendChild(detailEl);
+    }
+
+    line.append(marker, timestamp, copy);
+    line.style.display = logLevelFilter === 'all' || normalizedLevel === logLevelFilter ? '' : 'none';
     
     const empty = logPanel.querySelector('.log-empty');
     if (empty) empty.remove();
@@ -600,7 +708,17 @@
       logPanel.removeChild(logPanel.firstChild);
     }
     
-    logPanel.scrollTop = logPanel.scrollHeight;
+    if (shouldScroll) logPanel.scrollTop = logPanel.scrollHeight;
+
+    const entryCount = logPanel.querySelectorAll('.log-line').length;
+    const entryCountEl = $('logEntryCount');
+    if (entryCountEl) entryCountEl.textContent = `${entryCount} ${entryCount === 1 ? 'entry' : 'entries'}`;
+    const alertCount = logPanel.querySelectorAll('.log-line.warning, .log-line.error').length;
+    const alertCountEl = $('logAlertCount');
+    if (alertCountEl) {
+      alertCountEl.hidden = alertCount === 0;
+      alertCountEl.textContent = `${alertCount} ${alertCount === 1 ? 'alert' : 'alerts'}`;
+    }
     
     // Update status
     const statusText = document.querySelector('.log-status-text');
@@ -615,6 +733,9 @@
 
   function clearLog() {
     logPanel.innerHTML = `<div class="log-empty">Log cleared.</div>`;
+    $('logEntryCount').textContent = '0 entries';
+    $('logAlertCount').hidden = true;
+    $('logAlertCount').textContent = '';
     const statusText = document.querySelector('.log-status-text');
     if (statusText) statusText.textContent = 'Ready';
     const statusTime = document.querySelector('.log-status-time');
@@ -1543,8 +1664,8 @@
     nodeContextMenuTarget = nodeId;
     const menu = nodeContextMenu;
     menu.style.display = 'block';
-    menu.style.left = Math.min(e.clientX, window.innerWidth - 180) + 'px';
-    menu.style.top = Math.min(e.clientY, window.innerHeight - 160) + 'px';
+    menu.style.left = Math.min(e.clientX, window.innerWidth - 220) + 'px';
+    menu.style.top = Math.min(e.clientY, window.innerHeight - 190) + 'px';
     e.preventDefault();
     e.stopPropagation();
   }
@@ -1577,11 +1698,10 @@
         break;
       }
       case 'previewData':
-        if (node.preview) {
-          showDataPreview(node);
-        } else {
-          showNotification('No data preview available. Run the workflow first.', 'info', 2000);
-        }
+        requestStepPreview(targetId);
+        break;
+      case 'runUntilStep':
+        requestRunUntilStep(targetId);
         break;
       case 'renameNode': {
         openConfigPanel(targetId);
@@ -1735,31 +1855,291 @@
     }
   }
 
-  btnRun.addEventListener('click', () => {
+  function focusWorkflowNode(activityId) {
+    if (!activityId) return;
+    const node = dagNodes.get(activityId);
+    if (!node) return;
+    dagSelectedNodes.clear();
+    dagSelectedNodes.add(activityId);
+    dagUpdateSelectionVisuals();
+    openConfigPanel(activityId);
+  }
+
+  function showPreflightReport(issues, allowRun, onRun, options = {}) {
+    const overlay = document.createElement('div');
+    overlay.className = 'params-modal-overlay';
+    overlay.style.zIndex = '2000';
+    const modal = document.createElement('div');
+    modal.className = 'params-modal';
+    modal.innerHTML =
+      '<div class="params-modal-header"></div>' +
+      '<div class="params-modal-body"></div>' +
+      '<div class="params-modal-footer"></div>';
+    modal.querySelector('.params-modal-header').textContent = options.title || 'Workflow Check';
+    const body = modal.querySelector('.params-modal-body');
+    const footer = modal.querySelector('.params-modal-footer');
+
+    if (options.description) {
+      const description = document.createElement('div');
+      description.className = 'workflow-modal-intro';
+      description.textContent = options.description;
+      body.appendChild(description);
+    }
+
+    if (!issues.length) {
+      const clean = document.createElement('div');
+      clean.className = 'workflow-modal-intro';
+      clean.textContent = 'No validation errors or overwrite warnings were found.';
+      body.appendChild(clean);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'workflow-issue-list';
+      for (const issue of issues) {
+        const row = document.createElement('div');
+        row.className = `workflow-issue ${issue.severity === 'error' ? 'error' : 'warning'}`;
+        const severity = document.createElement('span');
+        severity.className = 'workflow-issue-severity';
+        severity.textContent = issue.severity;
+        const message = document.createElement('span');
+        message.className = 'workflow-issue-message';
+        message.textContent = issue.message;
+        row.appendChild(severity);
+        row.appendChild(message);
+        if (issue.activityId) {
+          const jump = document.createElement('button');
+          jump.className = 'btn-secondary';
+          jump.type = 'button';
+          jump.textContent = 'Open step';
+          jump.addEventListener('click', () => {
+            overlay.remove();
+            focusWorkflowNode(issue.activityId);
+          });
+          row.appendChild(jump);
+        }
+        list.appendChild(row);
+      }
+      body.appendChild(list);
+    }
+
+    const close = document.createElement('button');
+    close.className = 'btn-secondary';
+    close.type = 'button';
+    close.textContent = issues.length ? 'Close' : 'Done';
+    close.addEventListener('click', () => overlay.remove());
+    footer.appendChild(close);
+
+    const hasErrors = issues.some(issue => issue.severity === 'error');
+    if (allowRun && !hasErrors) {
+      const run = document.createElement('button');
+      run.className = 'btn-primary';
+      run.type = 'button';
+      run.textContent = options.runLabel
+        ? `${options.runLabel}${issues.length ? ' Anyway' : ''}`
+        : issues.length ? 'Run Anyway' : 'Run Workflow';
+      run.addEventListener('click', () => {
+        overlay.remove();
+        onRun();
+      });
+      footer.appendChild(run);
+    }
+
+    overlay.appendChild(modal);
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  }
+
+  function requestPreflight(forRun, runUntilActivityId = null) {
     if (steps.length === 0) {
       logLine('No steps to run.', 'warn');
-      showNotification('No steps to run', 'warning', 2000);
+      showPreflightReport([{ severity: 'error', message: 'Add at least one activity before checking or running the workflow.' }], false);
       return;
     }
-    // Seed any empty connection fields from the first available option so
-    // validation never reports a missing connection when connections exist.
-    autoFillConnections(steps);
 
-    const invalid = firstInvalidStep(steps);
-    if (invalid) {
-      const msg = `Missing required field "${invalid.label}" in step "${invalid.step.id}"`;
-      logLine(msg, 'error');
-      showNotification(msg, 'warning', 3000);
-      renderCanvas();
-      highlightInvalidField(invalid.step, invalid.field);
-      return;
+    const canvasSteps = Array.from(dagNodes.values());
+    autoFillConnections(canvasSteps);
+
+    if (!runUntilActivityId) {
+      const graphIssues = dagValidateGraph();
+      if (graphIssues.errors.length > 0) {
+        showPreflightReport(graphIssues.errors.map(message => ({ severity: 'error', message })), false);
+        return;
+      }
+
+      const invalid = firstInvalidStep(canvasSteps);
+      if (invalid) {
+        const msg = `Missing required field "${invalid.label}" in step "${invalid.step.id}"`;
+        logLine(msg, 'error');
+        renderCanvas();
+        highlightInvalidField(invalid.step, invalid.field);
+        return;
+      }
     }
-    steps.forEach(s => { s.status = 'Pending'; s.stats = {}; s.error = null; });
+
+    pendingPreflightWorkflow = buildWorkflowDef();
+    preflightRunRequested = !!forRun;
+    pendingRunUntilActivityId = runUntilActivityId;
+    vscode.postMessage({
+      type: 'preflight',
+      workflow: pendingPreflightWorkflow,
+      runUntilActivityId
+    });
+  }
+
+  function startWorkflowExecution(workflow, parameters, previewActivityId, runUntilActivityId) {
+    const canvasSteps = Array.from(dagNodes.values());
+    canvasSteps.forEach(s => { s.status = 'Pending'; s.stats = {}; s.error = null; s.preview = null; });
+    steps.forEach(s => { s.status = 'Pending'; s.stats = {}; s.error = null; s.preview = null; });
     renderCanvas();
     setRunning(true);
-    logLine('─── Running workflow ───', 'info');
-    vscode.postMessage({ type: 'run', workflow: buildWorkflowDef() });
+    if (previewActivityId) {
+      logLine(`Step preview is limited to ${PREVIEW_ROW_LIMIT} rows per step.`, 'info');
+      logLine(`─── Previewing through ${previewActivityId} ───`, 'info');
+      vscode.postMessage({
+        type: 'previewStep',
+        workflow,
+        activityId: previewActivityId,
+        parameters
+      });
+    } else if (runUntilActivityId) {
+      const target = dagNodes.get(runUntilActivityId);
+      const targetName = target && (target.displayName || target.type) || runUntilActivityId;
+      logLine(`─── Running workflow through ${targetName} ───`, 'info');
+      vscode.postMessage({
+        type: 'runUntilStep',
+        workflow,
+        activityId: runUntilActivityId,
+        parameters
+      });
+    } else {
+      logLine('─── Running workflow ───', 'info');
+      vscode.postMessage({ type: 'run', workflow, parameters });
+    }
+  }
+
+  function continueAfterPreflight() {
+    const workflow = pendingPreflightWorkflow;
+    const runUntilActivityId = pendingRunUntilActivityId;
+    pendingPreflightWorkflow = null;
+    pendingRunUntilActivityId = null;
+    if (!workflow) return;
+    if (Array.isArray(workflow.parameters) && workflow.parameters.length > 0) {
+      openRunParametersModal(workflow, null, runUntilActivityId);
+      return;
+    }
+    startWorkflowExecution(workflow, {}, null, runUntilActivityId);
+  }
+
+  btnCheck.addEventListener('click', () => {
+    logLine('Checking workflow…', 'info');
+    requestPreflight(false);
   });
+  btnRun.addEventListener('click', () => requestPreflight(true));
+
+  function openTemplatesModal() {
+    const overlay = document.createElement('div');
+    overlay.className = 'params-modal-overlay';
+    overlay.style.zIndex = '2000';
+    const modal = document.createElement('div');
+    modal.className = 'params-modal';
+    modal.innerHTML =
+      '<div class="params-modal-header">✨ Workflow Templates</div>' +
+      '<div class="params-modal-body"><div class="workflow-modal-intro">Start with a working pipeline, then customize its steps and parameters.</div><div class="workflow-template-list"></div></div>' +
+      '<div class="params-modal-footer"></div>';
+    const list = modal.querySelector('.workflow-template-list');
+
+    for (const template of workflowTemplates) {
+      const card = document.createElement('div');
+      card.className = 'workflow-template-card';
+      const title = document.createElement('div');
+      title.className = 'workflow-template-title';
+      title.textContent = template.name;
+      const description = document.createElement('div');
+      description.className = 'workflow-template-description';
+      description.textContent = template.description;
+      const useButton = document.createElement('button');
+      useButton.className = 'btn-primary';
+      useButton.type = 'button';
+      useButton.textContent = 'Use template';
+      useButton.addEventListener('click', () => {
+        const applyTemplate = () => {
+          loadWorkflowDef(template.workflow);
+          currentFile = null;
+          updateFileInfo();
+          overlay.remove();
+          showNotification(`Loaded template: ${template.name}`, 'success', 2000);
+        };
+        if (dagNodes.size > 0) {
+          webviewConfirm('Replace the current canvas with this template?', applyTemplate, 'Replace');
+        } else {
+          applyTemplate();
+        }
+      });
+      card.appendChild(title);
+      card.appendChild(description);
+      card.appendChild(useButton);
+      list.appendChild(card);
+    }
+    const close = document.createElement('button');
+    close.className = 'btn-secondary';
+    close.type = 'button';
+    close.textContent = 'Close';
+    close.addEventListener('click', () => overlay.remove());
+    modal.querySelector('.params-modal-footer').appendChild(close);
+    overlay.appendChild(modal);
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  }
+
+  btnTemplates.addEventListener('click', openTemplatesModal);
+  btnEmptyTemplates.addEventListener('click', openTemplatesModal);
+
+  function requestStepPreview(activityId) {
+    if (!activityId || running) return;
+    const workflow = buildWorkflowDef();
+    if (Array.isArray(workflow.parameters) && workflow.parameters.length > 0) {
+      openRunParametersModal(workflow, activityId);
+    } else {
+      startWorkflowExecution(workflow, {}, activityId);
+    }
+  }
+
+  function requestRunUntilStep(activityId) {
+    if (!activityId || running) return;
+    const target = dagNodes.get(activityId);
+    const targetName = target && (target.displayName || target.type) || activityId;
+    requestPreflight(true, activityId);
+    logLine(`Checking workflow path through "${targetName}"…`, 'info');
+  }
+
+  function handlePreflightResult(issues) {
+    const shouldRun = preflightRunRequested;
+    const runUntilActivityId = pendingRunUntilActivityId;
+    preflightRunRequested = false;
+    const hasErrors = issues.some(issue => issue.severity === 'error');
+    const hasWarnings = issues.some(issue => issue.severity === 'warning');
+    if (shouldRun && !runUntilActivityId && !hasErrors && !hasWarnings) {
+      continueAfterPreflight();
+      return;
+    }
+    const target = runUntilActivityId && dagNodes.get(runUntilActivityId);
+    const targetName = target && (target.displayName || target.type) || runUntilActivityId;
+    showPreflightReport(
+      issues,
+      shouldRun && !hasErrors,
+      continueAfterPreflight,
+      runUntilActivityId
+        ? {
+          title: `Run Until Step — ${targetName}`,
+          description: 'This runs the selected step and its upstream dependencies normally. Included steps may write files or affect connected systems; downstream steps will not run.',
+          runLabel: 'Run Until Step'
+        }
+        : {}
+    );
+  }
 
   btnStop.addEventListener('click', () => {
     logLine('Stop requested — current step will complete.', 'warn');
@@ -1772,7 +2152,12 @@
   btnNew.addEventListener('click', () => {
     const doNew = () => {
       steps = [];
+      dagNodes.clear();
+      dagEdges.clear();
+      dagSelectedNodes.clear();
+      dagSelectedEdge = null;
       stepCounter = 1;
+      workflowParameters = [];
       currentFile = null;
       workflowName.value = DEFAULT_WORKFLOW_NAME;
       updateFileInfo();
@@ -1827,15 +2212,11 @@
   btnToggleLog.addEventListener('click', () => {
     const container = document.querySelector('.log-container');
     isLogCollapsed = !isLogCollapsed;
-    if (isLogCollapsed) {
-      container.style.maxHeight = '0px';
-      container.style.overflow = 'hidden';
-      btnToggleLog.textContent = '▸';
-    } else {
-      container.style.maxHeight = '200px';
-      container.style.overflow = '';
-      btnToggleLog.textContent = '▾';
-    }
+    container.classList.toggle('is-collapsed', isLogCollapsed);
+    btnToggleLog.textContent = isLogCollapsed ? '▸' : '▾';
+    btnToggleLog.title = isLogCollapsed ? 'Expand execution log' : 'Collapse execution log';
+    btnToggleLog.setAttribute('aria-label', btnToggleLog.title);
+    btnToggleLog.setAttribute('aria-expanded', String(!isLogCollapsed));
   });
 
   // Log level filter
@@ -1844,7 +2225,7 @@
     // Re-render log with filter
     const lines = logPanel.querySelectorAll('.log-line');
     lines.forEach(line => {
-      const level = line.className.replace('log-line ', '');
+      const level = line.dataset.level;
       line.style.display = (logLevelFilter === 'all' || level === logLevelFilter) ? '' : 'none';
     });
   });
@@ -1898,6 +2279,7 @@
 
       case 'init':
         activities = msg.activities || [];
+        workflowTemplates = msg.templates || [];
         buildPalette(activities);
         if (msg.workflow) {
           loadWorkflowDef(msg.workflow);
@@ -1910,18 +2292,39 @@
         }
         break;
 
+      case 'preflightResult':
+        handlePreflightResult(msg.issues || []);
+        break;
+
+      case 'parameterSets':
+      case 'parameterSetSaved':
+      case 'parameterSetDeleted':
+        currentParameterSets = msg.sets || [];
+        if (runParameterModal) renderParameterSetControls();
+        if (msg.type === 'parameterSetSaved') {
+          showNotification('Parameter set saved locally.', 'success', 1800);
+        }
+        break;
+
+      case 'parameterSetError':
+        showNotification(msg.message || 'Unable to save parameter set.', 'error', 3500);
+        break;
+
       case 'activityState': {
         const step = findStepById(steps, msg.activityId);
-        if (!step) break;
-        step.status = msg.state;
-        step.stats = msg.stats || step.stats;
-        step.error = msg.error || null;
-        // Also sync the DAG node state so the canvas reflects status changes
+        // Branch nodes (ifElse Yes/No) only exist on the canvas, not in `steps`
         const dagNode = dagNodes.get(msg.activityId);
+        if (!step && !dagNode) break;
+        if (step) {
+          step.status = msg.state;
+          step.stats = msg.stats || step.stats;
+          step.error = msg.error || null;
+        }
+        // Sync the DAG node state so the canvas reflects status changes
         if (dagNode) {
-          dagNode.status = step.status;
-          dagNode.stats = step.stats;
-          dagNode.error = step.error;
+          dagNode.status = msg.state;
+          dagNode.stats = msg.stats || dagNode.stats;
+          dagNode.error = msg.error || null;
           // Store dataset preview if provided
           if (msg.stats && msg.stats.preview) {
             dagNode.preview = msg.stats.preview;
@@ -1929,13 +2332,28 @@
         }
         dagRenderAll();
         renderCanvas();
-        const sym = { Completed: '✓', Failed: '✗', Running: '…' }[msg.state] || '·';
-        const level = msg.state === 'Failed' ? 'error' : msg.state === 'Completed' ? 'success' : 'info';
-        logLine(`${sym} ${msg.activityId} → ${msg.state}${msg.error ? ': ' + msg.error : ''}`, level);
+        const displayName = (dagNode && dagNode.displayName) || (step && step.displayName) ||
+          (activities.find(activity => activity.type === ((dagNode && dagNode.type) || (step && step.type))) || {}).displayName ||
+          msg.activityId;
+        const level = msg.state === 'Failed' ? 'error' : msg.state === 'Completed' ? 'success' : msg.state === 'Skipped' ? 'warning' : 'info';
+        const details = [displayName, msg.activityId];
+        if (msg.stats && Number.isFinite(msg.stats.executionTime)) {
+          details.push(`${msg.stats.executionTime} ms`);
+        }
+        if (msg.stats && msg.stats.preview && Number.isFinite(msg.stats.preview.rowCount)) {
+          details.push(`${msg.stats.preview.rowCount} rows`);
+        }
+        if (msg.stats && Number.isFinite(msg.stats.rowsInvalid)) {
+          details.push(`${msg.stats.rowsInvalid} invalid rows`);
+        }
+        const stateMessage = msg.state === 'Failed' && msg.error ? `Failed: ${msg.error}` : msg.state;
+        logLine(stateMessage, level, details.join(' · '));
         break;
       }
 
       case 'runComplete':
+      case 'runUntilComplete': {
+        const ranUntilStep = msg.type === 'runUntilComplete';
         setRunning(false);
         progressFill.style.width = '100%';
         progressText.textContent = '100%';
@@ -1990,11 +2408,18 @@
           }
         }
         
-        logLine(msg.success ? '─── ✅ Completed ───' : `─── ❌ Failed: ${msg.error} ───`,
+        const successLabel = ranUntilStep ? '─── ✅ Run through step completed ───' : '─── ✅ Completed ───';
+        logLine(msg.success ? successLabel : `─── ❌ Failed: ${msg.error} ───`,
                 msg.success ? 'success' : 'error');
         
         if (msg.success) {
-          showNotification('Workflow completed successfully!', 'success', 2500);
+          showNotification(
+            ranUntilStep
+              ? `Workflow ran through "${msg.targetName || msg.activityId}" successfully.`
+              : 'Workflow completed successfully!',
+            'success',
+            2500
+          );
         } else {
           showNotification(`Workflow failed: ${msg.error}`, 'error', 4000);
 
@@ -2014,11 +2439,28 @@
           }
         }
         break;
+      }
 
       case 'runProgress':
         progressFill.style.width = (msg.pct || 0) + '%';
         progressText.textContent = (msg.pct || 0) + '%';
         break;
+
+      case 'previewComplete': {
+        setRunning(false);
+        progressFill.style.width = '0%';
+        progressText.textContent = '0%';
+        const node = dagNodes.get(msg.activityId);
+        if (msg.success && node && node.preview) {
+          logLine(`Preview ready for ${node.displayName || node.type}.`, 'success');
+          showDataPreview(node);
+        } else {
+          const error = msg.error || msg.message || 'Step preview failed.';
+          logLine(`Preview failed: ${error}`, 'error');
+          showNotification(`Preview failed: ${error}`, 'error', 4000);
+        }
+        break;
+      }
 
       case 'saved':
         currentFile = msg.filePath;
@@ -2161,6 +2603,22 @@
         const defInp = input('Default', p.defaultValue !== undefined && p.defaultValue !== null ? String(p.defaultValue) : '', v => { p.defaultValue = v; });
         defInp.placeholder = 'Default ({{var}} ok)';
 
+        const sensitiveLabel = document.createElement('label');
+        sensitiveLabel.className = 'workflow-sensitive-label';
+        const sensitiveChk = document.createElement('input');
+        sensitiveChk.type = 'checkbox';
+        sensitiveChk.checked = !!p.sensitive;
+        sensitiveChk.title = 'Sensitive values are never stored in parameter sets or workflow defaults';
+        sensitiveChk.addEventListener('change', () => {
+          p.sensitive = sensitiveChk.checked;
+          if (p.sensitive) {
+            p.defaultValue = '';
+            defInp.value = '';
+          }
+        });
+        sensitiveLabel.appendChild(sensitiveChk);
+        sensitiveLabel.appendChild(document.createTextNode('Sensitive'));
+
         const del = document.createElement('button');
         del.className = 'btn-icon btn-remove-action';
         del.textContent = '−';
@@ -2169,7 +2627,7 @@
         del.addEventListener('click', () => { workflowParameters.splice(idx, 1); rebuild(); });
 
         row.appendChild(nameInp); row.appendChild(labelInp); row.appendChild(typeSel);
-        row.appendChild(reqChk); row.appendChild(defInp); row.appendChild(del);
+        row.appendChild(reqChk); row.appendChild(sensitiveLabel); row.appendChild(defInp); row.appendChild(del);
         body.appendChild(row);
       });
 
@@ -2177,7 +2635,7 @@
       addBtn.className = 'btn-add-action';
       addBtn.textContent = '+ Add Parameter';
       addBtn.addEventListener('click', () => {
-        workflowParameters.push({ name: '', label: '', type: 'string', required: false, defaultValue: '' });
+        workflowParameters.push({ name: '', label: '', type: 'string', required: false, defaultValue: '', sensitive: false });
         rebuild();
       });
       body.appendChild(addBtn);
@@ -2229,6 +2687,289 @@
     }
   }
 
+  function getWorkflowParameterIdentity(workflow) {
+    return currentFile || `unsaved:${workflow.name || workflowName.value || DEFAULT_WORKFLOW_NAME}`;
+  }
+
+  function renderParameterSetControls() {
+    if (!runParameterModal) return;
+    const select = runParameterModal.presetSelect;
+    const deleteButton = runParameterModal.deleteButton;
+    select.innerHTML = '';
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = currentParameterSets.length ? 'Load saved parameter set…' : 'No saved parameter sets';
+    select.appendChild(empty);
+    for (const set of currentParameterSets) {
+      const option = document.createElement('option');
+      option.value = set.name;
+      option.textContent = set.name;
+      select.appendChild(option);
+    }
+    deleteButton.disabled = currentParameterSets.length === 0;
+  }
+
+  function readRunParameterValues(showErrors) {
+    if (!runParameterModal) return null;
+    const values = {};
+    for (const parameter of runParameterModal.parameters) {
+      const control = runParameterModal.inputs.get(parameter.name);
+      if (!control) continue;
+      const raw = control.value;
+      if (raw === '') {
+        if (parameter.required && showErrors) {
+          control.focus();
+          throw new Error(`"${parameter.label || parameter.name}" is required.`);
+        }
+        continue;
+      }
+
+      switch (parameter.type || 'string') {
+        case 'number': {
+          const value = Number(raw);
+          if (!Number.isFinite(value)) throw new Error(`"${parameter.label || parameter.name}" must be a valid number.`);
+          values[parameter.name] = value;
+          break;
+        }
+        case 'boolean':
+          values[parameter.name] = raw === 'true';
+          break;
+        case 'array':
+        case 'object': {
+          let value;
+          try {
+            value = JSON.parse(raw);
+          } catch {
+            throw new Error(`"${parameter.label || parameter.name}" must contain valid JSON.`);
+          }
+          const validType = parameter.type === 'array'
+            ? Array.isArray(value)
+            : value !== null && typeof value === 'object' && !Array.isArray(value);
+          if (!validType) {
+            throw new Error(`"${parameter.label || parameter.name}" must be a JSON ${parameter.type}.`);
+          }
+          values[parameter.name] = value;
+          break;
+        }
+        default:
+          values[parameter.name] = raw;
+      }
+    }
+    return values;
+  }
+
+  function openRunParametersModal(workflow, previewActivityId, runUntilActivityId) {
+    if (runParameterModal) runParameterModal.overlay.remove();
+    const parameters = (workflow.parameters || []).filter(p => p && p.name);
+    if (parameters.length === 0) {
+      startWorkflowExecution(workflow, {}, previewActivityId || null, runUntilActivityId || null);
+      return;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'params-modal-overlay';
+    overlay.style.zIndex = '2000';
+    const modal = document.createElement('div');
+    modal.className = 'params-modal';
+    const header = document.createElement('div');
+    header.className = 'params-modal-header';
+    const target = runUntilActivityId && dagNodes.get(runUntilActivityId);
+    const targetName = target && (target.displayName || target.type) || runUntilActivityId;
+    header.textContent = previewActivityId
+      ? 'Preview Step — Parameters'
+      : runUntilActivityId ? `Run Until ${targetName} — Parameters` : 'Run Workflow — Parameters';
+
+    const body = document.createElement('div');
+    body.className = 'params-modal-body';
+    const hint = document.createElement('div');
+    hint.className = 'workflow-modal-intro';
+    hint.textContent = 'Enter values for this run. Saved parameter sets are local to this workspace; sensitive values are never included.';
+    body.appendChild(hint);
+
+    const setControls = document.createElement('div');
+    setControls.className = 'parameter-set-controls';
+    const presetSelect = document.createElement('select');
+    presetSelect.className = 'config-select';
+    presetSelect.setAttribute('aria-label', 'Saved parameter sets');
+    const deleteButton = document.createElement('button');
+    deleteButton.className = 'btn-secondary';
+    deleteButton.type = 'button';
+    deleteButton.textContent = 'Delete';
+    const setNameInput = document.createElement('input');
+    setNameInput.className = 'config-input';
+    setNameInput.type = 'text';
+    setNameInput.placeholder = 'Name this parameter set';
+    const saveSetButton = document.createElement('button');
+    saveSetButton.className = 'btn-secondary';
+    saveSetButton.type = 'button';
+    saveSetButton.textContent = 'Save Set';
+    setControls.appendChild(presetSelect);
+    setControls.appendChild(deleteButton);
+    setControls.appendChild(setNameInput);
+    setControls.appendChild(saveSetButton);
+    body.appendChild(setControls);
+
+    const inputList = document.createElement('div');
+    inputList.className = 'run-parameter-list';
+    const inputs = new Map();
+    for (const parameter of parameters) {
+      const field = document.createElement('label');
+      field.className = 'run-parameter-field';
+      const label = document.createElement('span');
+      label.className = 'run-parameter-label';
+      label.textContent = parameter.label || parameter.name;
+      if (parameter.required) {
+        const required = document.createElement('span');
+        required.className = 'run-parameter-required';
+        required.textContent = '*';
+        label.appendChild(required);
+      }
+      field.appendChild(label);
+
+      let control;
+      if (parameter.type === 'boolean') {
+        control = document.createElement('select');
+        control.className = 'config-select';
+        const unset = document.createElement('option');
+        unset.value = '';
+        unset.textContent = parameter.required ? 'Choose true or false…' : 'Not specified';
+        control.appendChild(unset);
+        for (const value of ['true', 'false']) {
+          const option = document.createElement('option');
+          option.value = value;
+          option.textContent = value;
+          control.appendChild(option);
+        }
+        if (!parameter.sensitive && parameter.defaultValue !== undefined && parameter.defaultValue !== null) {
+          control.value = String(parameter.defaultValue);
+        }
+      } else {
+        control = document.createElement(parameter.type === 'array' || parameter.type === 'object' ? 'textarea' : 'input');
+        control.className = 'config-input';
+        if (control.tagName === 'INPUT') {
+          control.type = parameter.sensitive ? 'password' : parameter.type === 'number' ? 'number' : 'text';
+        } else {
+          control.rows = 3;
+          control.spellcheck = false;
+        }
+        if (!parameter.sensitive && parameter.defaultValue !== undefined && parameter.defaultValue !== null) {
+          control.value = typeof parameter.defaultValue === 'string'
+            ? parameter.defaultValue
+            : JSON.stringify(parameter.defaultValue);
+        }
+        control.placeholder = parameter.type === 'array' || parameter.type === 'object'
+          ? `Enter a JSON ${parameter.type}`
+          : parameter.sensitive ? 'Enter a value for this run (not saved)' : '';
+      }
+      control.dataset.parameterName = parameter.name;
+      inputs.set(parameter.name, control);
+      field.appendChild(control);
+      inputList.appendChild(field);
+    }
+    body.appendChild(inputList);
+
+    const footer = document.createElement('div');
+    footer.className = 'params-modal-footer';
+    const cancelButton = document.createElement('button');
+    cancelButton.className = 'btn-secondary';
+    cancelButton.type = 'button';
+    cancelButton.textContent = 'Cancel';
+    const runButton = document.createElement('button');
+    runButton.className = 'btn-primary';
+    runButton.type = 'button';
+    runButton.textContent = previewActivityId
+      ? 'Preview'
+      : runUntilActivityId ? 'Run Until Step' : 'Run';
+    footer.appendChild(cancelButton);
+    footer.appendChild(runButton);
+    modal.appendChild(header);
+    modal.appendChild(body);
+    modal.appendChild(footer);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+
+    const identity = getWorkflowParameterIdentity(workflow);
+    runParameterModal = {
+      overlay,
+      parameters,
+      inputs,
+      presetSelect,
+      deleteButton,
+      workflow,
+      previewActivityId: previewActivityId || null,
+      runUntilActivityId: runUntilActivityId || null,
+      identity
+    };
+    currentParameterSets = [];
+    renderParameterSetControls();
+    vscode.postMessage({ type: 'loadParameterSets', workflowIdentity: identity });
+
+    presetSelect.addEventListener('change', () => {
+      const selected = currentParameterSets.find(set => set.name === presetSelect.value);
+      if (!selected) return;
+      for (const parameter of parameters) {
+        const control = inputs.get(parameter.name);
+        if (!control) continue;
+        if (parameter.sensitive) {
+          control.value = '';
+          continue;
+        }
+        const value = selected.values && selected.values[parameter.name];
+        control.value = value === undefined || value === null
+          ? ''
+          : typeof value === 'string' ? value : JSON.stringify(value);
+      }
+    });
+
+    deleteButton.addEventListener('click', () => {
+      if (!presetSelect.value) return;
+      vscode.postMessage({
+        type: 'deleteParameterSet',
+        workflowIdentity: identity,
+        name: presetSelect.value
+      });
+    });
+
+    saveSetButton.addEventListener('click', () => {
+      const name = setNameInput.value.trim();
+      if (!name) {
+        showNotification('Enter a name for the parameter set.', 'warning', 2500);
+        setNameInput.focus();
+        return;
+      }
+      try {
+        const values = readRunParameterValues(false);
+        vscode.postMessage({
+          type: 'saveParameterSet',
+          workflowIdentity: identity,
+          name,
+          values,
+          workflow
+        });
+      } catch (error) {
+        showNotification(error.message, 'error', 3000);
+      }
+    });
+
+    const close = () => {
+      overlay.remove();
+      if (runParameterModal && runParameterModal.overlay === overlay) runParameterModal = null;
+    };
+    cancelButton.addEventListener('click', close);
+    overlay.addEventListener('click', event => {
+      if (event.target === overlay) close();
+    });
+    runButton.addEventListener('click', () => {
+      try {
+        const values = readRunParameterValues(true);
+        close();
+        startWorkflowExecution(workflow, values, previewActivityId || null, runUntilActivityId || null);
+      } catch (error) {
+        showNotification(error.message, 'error', 3000);
+      }
+    });
+  }
+
   paramsBtn.addEventListener('click', openParamsModal);
 
   function modalEl(className, text) {
@@ -2250,7 +2991,10 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (paramsModal) closeParamsModal();
+      if (runParameterModal) {
+        runParameterModal.overlay.remove();
+        runParameterModal = null;
+      } else if (paramsModal) closeParamsModal();
       else if (configPanelNodeId) closeConfigPanel();
     }
   });
@@ -2553,23 +3297,109 @@
    * @param {string} [label] 
    * @returns {string} Edge ID
    */
-  function dagAddEdge(sourceNodeId, sourcePort, targetNodeId, targetPort, label) {
-    // Validate: no self-loops
-    if (sourceNodeId === targetNodeId) {
-      showNotification('Cannot connect a node to itself', 'warning');
-      return null;
-    }
+  /** Max incoming connections a node accepts on a given input port. */
+  function dagInputCapacity(node, port) {
+    if (port === 'input2') return 1;
+    const act = node ? activities.find(a => a.type === node.type) : null;
+    return act && act.maxInputs !== undefined ? act.maxInputs : 1;
+  }
 
-    // Validate: no duplicate edges
+  /**
+   * Check whether source→target can be connected.
+   * Returns { ok, reason?, replaceEdgeId? }. When the target input is already
+   * used and only accepts one connection, the existing connection is replaced.
+   */
+  function dagCanConnect(sourceNodeId, sourcePort, targetNodeId, targetPort) {
+    const srcNode = dagNodes.get(sourceNodeId);
+    const tgtNode = dagNodes.get(targetNodeId);
+    if (!srcNode || !tgtNode) return { ok: false, reason: 'Unknown node' };
+    if (sourceNodeId === targetNodeId) return { ok: false, reason: 'Cannot connect a node to itself' };
+    if (dagPortIsInput(sourcePort) || !dagPortIsInput(targetPort)) {
+      return { ok: false, reason: 'Connect an output port to an input port' };
+    }
     for (const edge of dagEdges.values()) {
       if (edge.source.nodeId === sourceNodeId && edge.source.port === sourcePort &&
           edge.target.nodeId === targetNodeId && edge.target.port === targetPort) {
-        showNotification('Connection already exists', 'warning');
-        return null;
+        return { ok: false, reason: 'Connection already exists' };
+      }
+    }
+    // A path target → … → source would make this connection close a loop
+    if (dagReachableFrom([targetNodeId]).has(sourceNodeId)) {
+      return { ok: false, reason: 'That connection would create a cycle' };
+    }
+    const incoming = Array.from(dagEdges.values())
+      .filter(e => e.target.nodeId === targetNodeId && e.target.port === targetPort);
+    const capacity = dagInputCapacity(tgtNode, targetPort);
+    if (incoming.length >= capacity) {
+      if (capacity === 1) return { ok: true, replaceEdgeId: incoming[0].id };
+      return { ok: false, reason: `This input accepts at most ${capacity} connections` };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Check the whole graph before a run. Returns { errors, warnings } (arrays of
+   * messages). Mirrors the engine's rules so problems surface on the canvas.
+   */
+  function dagValidateGraph() {
+    const errors = [];
+    const warnings = [];
+    const nameOf = (n) => n.displayName || n.id;
+
+    // Nodes inside ifElse Yes/No branches are executed by the ifElse itself
+    const branchIds = new Set();
+    for (const n of dagNodes.values()) {
+      if (n.type !== 'ifElse') continue;
+      for (const id of dagCollectBranch(n.id, 'then')) branchIds.add(id);
+      for (const id of dagCollectBranch(n.id, 'else')) branchIds.add(id);
+    }
+    const topNodes = Array.from(dagNodes.values()).filter(n => !branchIds.has(n.id));
+    const topIds = new Set(topNodes.map(n => n.id));
+
+    const incoming = new Map();
+    const connected = new Set();
+    let cyclic = false;
+    for (const e of dagEdges.values()) {
+      if (!topIds.has(e.source.nodeId) || !topIds.has(e.target.nodeId)) continue;
+      const key = `${e.target.nodeId}|${e.target.port}`;
+      incoming.set(key, (incoming.get(key) || 0) + 1);
+      connected.add(e.target.nodeId);
+      if (dagReachableFrom([e.target.nodeId]).has(e.source.nodeId)) cyclic = true;
+    }
+    if (cyclic) errors.push('The connections form a cycle. Remove one of the arrows that loops back.');
+    for (const [key, count] of incoming) {
+      const [id, port] = key.split('|');
+      const node = dagNodes.get(id);
+      const cap = dagInputCapacity(node, port);
+      if (count > cap) {
+        errors.push(`"${nameOf(node)}" has ${count} connections into its ${port === 'input2' ? 'right ' : ''}input but accepts at most ${cap}. Remove the extras, or merge them first with Union Datasets.`);
       }
     }
 
+    // Once any arrows exist, activities without an incoming arrow run with no input data
+    if (incoming.size > 0) {
+      for (const n of topNodes) {
+        const act = activities.find(a => a.type === n.type);
+        if (act && (act.category === 'Transformation' || act.category === 'Output') && !connected.has(n.id)) {
+          warnings.push(`"${nameOf(n)}" has no input connected and will run without data.`);
+        }
+      }
+    }
+    return { errors, warnings };
+  }
+
+  function dagAddEdge(sourceNodeId, sourcePort, targetNodeId, targetPort, label) {
+    const verdict = dagCanConnect(sourceNodeId, sourcePort, targetNodeId, targetPort);
+    if (!verdict.ok) {
+      showNotification(verdict.reason, 'warning');
+      return null;
+    }
+
     dagSaveState();
+    if (verdict.replaceEdgeId) {
+      dagEdges.delete(verdict.replaceEdgeId);
+      showNotification('Replaced the existing connection (this input takes one connection)', 'info', 2500);
+    }
     const edgeId = `edge_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     const edge = {
       id: edgeId,
@@ -2579,7 +3409,7 @@
     };
 
     dagEdges.set(edgeId, edge);
-    dagRenderEdge(edge);
+    dagRenderAll();
     dagUpdateMinimap();
 
     return edgeId;
@@ -2658,9 +3488,73 @@
     updateStatus();
   }
 
+  /** Create an SVG element with attributes (and optional text). */
+  function svgEl(tag, attrs, text) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) el.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function dagTrunc(s, n) {
+    const str = String(s === undefined || s === null ? '' : s);
+    return str.length > n ? str.slice(0, n - 1) + '…' : str;
+  }
+
+  /** One-line summary of the node's most meaningful setting, shown on the card. */
+  function dagNodeSummary(node, act) {
+    const cfg = node.config || {};
+    if (node.type === 'ifElse') {
+      if (cfg.conditionType === 'expression') return cfg.expression ? `if ${cfg.expression}` : '';
+      return cfg.column ? `${cfg.column} ${cfg.operator || ''} ${cfg.value === undefined ? '' : cfg.value}`.trim() : '';
+    }
+    const reqs = (act && act.configRequirements) || [];
+    const preferred = ['filePath', 'folderPath', 'sourcePath', 'url', 'query', 'sql', 'collection', 'columns',
+      'column', 'columnName', 'mapping', 'variableName', 'operation', 'expression', 'message', 'sortBy'];
+    const textTypes = ['string', 'text', 'file'];
+    const order = [
+      ...preferred.filter(n => reqs.some(r => r.name === n)),
+      ...reqs.filter(r => textTypes.includes(r.type)).map(r => r.name)
+    ];
+    for (const name of order) {
+      const v = cfg[name];
+      if (typeof v === 'string' && v.trim() !== '') {
+        const req = reqs.find(r => r.name === name);
+        if (req && req.type === 'file') return v.split(/[\\/]/).filter(Boolean).pop() || v;
+        return v.replace(/\s+/g, ' ').trim();
+      }
+    }
+    return '';
+  }
+
+  /** Text + css class for the status line at the bottom of a node card. */
+  function dagStatusLine(node) {
+    switch (node.status) {
+      case 'Running': return { text: 'Running…', cls: 'running' };
+      case 'Skipped': return { text: 'Skipped — upstream did not finish', cls: 'skipped' };
+      case 'Failed': return { text: node.error ? dagTrunc(node.error, 34) : 'Failed', cls: 'failed' };
+      case 'Completed': {
+        const s = node.stats || {};
+        const rows = s.outputRowCount !== undefined ? s.outputRowCount : (s.rowCount !== undefined ? s.rowCount : s.rows);
+        const parts = [];
+        if (rows !== undefined && typeof rows !== 'object') parts.push(`${rows} rows`);
+        if (s.executionTime !== undefined) parts.push(`${s.executionTime} ms`);
+        if (s.ignoredError) return { text: '⚠ error ignored · ' + (parts.join(' · ') || 'continued'), cls: 'warn' };
+        return { text: parts.join(' · ') || 'Completed', cls: 'completed' };
+      }
+      default:
+        return { text: node.onError === 'continue' ? '↷ continues on error' : '', cls: 'pending' };
+    }
+  }
+
   /**
-   * Render a single node.
-   * @param {Object} node 
+   * Render a single node as a card: category accent, icon, title, setting
+   * summary, live status line, and ports with generous hit areas.
+   * @param {Object} node
    */
   function dagRenderNode(node) {
     const act = activities.find(a => a.type === node.type);
@@ -2668,197 +3562,62 @@
 
     const meta = catMeta(act.category);
     const isSelected = dagSelectedNodes.has(node.id);
+    const status = (node.status || 'Pending').toLowerCase();
 
-    // Create node group
-    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-    g.setAttribute('class', `dag-node ${isSelected ? 'selected' : ''}`);
-    g.setAttribute('data-node-id', node.id);
-    g.setAttribute('transform', `translate(${node.position.x}, ${node.position.y})`);
+    const g = svgEl('g', {
+      class: `dag-node status-${status}${isSelected ? ' selected' : ''}`,
+      'data-node-id': node.id,
+      transform: `translate(${node.position.x}, ${node.position.y})`
+    });
+    g.appendChild(svgEl('title', null,
+      `${node.displayName || act.displayName}\n${act.displayName}${node.notes ? '\n\n' + node.notes : ''}`));
 
-    // Clipped content group — prevents text from overflowing the node box
-    const clip = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-    clip.setAttribute('clip-path', 'url(#dagNodeClip)');
+    // Clipped content group — keeps text inside the card
+    const clip = svgEl('g', { 'clip-path': 'url(#dagNodeClip)' });
+    clip.appendChild(svgEl('rect', { class: 'dag-node-body', width: DAG_NODE_WIDTH, height: DAG_NODE_HEIGHT }));
+    clip.appendChild(svgEl('rect', { class: 'dag-node-header', width: DAG_NODE_WIDTH, height: 26, style: `fill:${meta.bg}` }));
+    clip.appendChild(svgEl('rect', { class: 'dag-node-accent', width: 4, height: DAG_NODE_HEIGHT, fill: meta.color }));
 
-    // Node body
-    const body = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-    body.setAttribute('class', 'dag-node-body');
-    body.setAttribute('width', DAG_NODE_WIDTH);
-    body.setAttribute('height', DAG_NODE_HEIGHT);
-    clip.appendChild(body);
+    clip.appendChild(svgEl('text', { class: 'dag-node-icon', x: 14, y: 18 }, meta.icon));
+    clip.appendChild(svgEl('text', { class: 'dag-node-title', x: 34, y: 17 },
+      dagTrunc(node.displayName || act.displayName, 22)));
 
-    // Node header background
-    const headerBg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-    headerBg.setAttribute('class', 'dag-node-header');
-    headerBg.setAttribute('width', DAG_NODE_WIDTH);
-    headerBg.setAttribute('height', 24);
-    headerBg.setAttribute('rx', '6');
-    headerBg.setAttribute('ry', '6');
-    clip.appendChild(headerBg);
-
-    // Category icon
-    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-    icon.setAttribute('class', 'dag-node-icon');
-    icon.setAttribute('x', '12');
-    icon.setAttribute('y', '16');
-    icon.setAttribute('fill', meta.color);
-    icon.textContent = meta.icon;
-    clip.appendChild(icon);
-
-    // Node title (uses custom displayName, falls back to activity name)
-    const title = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-    title.setAttribute('class', 'dag-node-title');
-    title.setAttribute('x', '30');
-    title.setAttribute('y', '16');
-    title.textContent = node.displayName || act.displayName;
-    clip.appendChild(title);
-
-    // Node type label (show activity type, not the custom name)
-    const typeLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-    typeLabel.setAttribute('class', 'dag-node-type');
-    typeLabel.setAttribute('x', '12');
-    typeLabel.setAttribute('y', '42');
-    typeLabel.textContent = act.displayName;
-    clip.appendChild(typeLabel);
-
-    // Notes indicator (small icon if notes exist)
-    if (node.notes) {
-      const notesIcon = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      notesIcon.setAttribute('x', String(DAG_NODE_WIDTH - 28));
-      notesIcon.setAttribute('y', '16');
-      notesIcon.setAttribute('font-size', '10');
-      notesIcon.setAttribute('fill', 'var(--vscode-descriptionForeground, #9a9a9a)');
-      notesIcon.textContent = '📝';
-      notesIcon.title = node.notes;
-      clip.appendChild(notesIcon);
-
-      // Show first line of notes on the node
-      const notesPreview = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      notesPreview.setAttribute('class', 'dag-node-type');
-      notesPreview.setAttribute('x', '12');
-      notesPreview.setAttribute('y', '58');
-      notesPreview.setAttribute('fill', 'var(--vscode-descriptionForeground, #9a9a9a)');
-      notesPreview.setAttribute('font-style', 'italic');
-      const firstLine = node.notes.split('\n')[0].substring(0, 22);
-      notesPreview.textContent = firstLine + (node.notes.length > 22 ? '…' : '');
-      notesPreview.title = node.notes;
-      clip.appendChild(notesPreview);
-    }
-
-    // Status indicator
-    const statusCircle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    statusCircle.setAttribute('class', `dag-node-status ${node.status.toLowerCase()}`);
-    statusCircle.setAttribute('cx', String(DAG_NODE_WIDTH - 12));
-    statusCircle.setAttribute('cy', '12');
-    statusCircle.setAttribute('r', '4');
-    clip.appendChild(statusCircle);
-
-    // Error indicator
-    if (node.error) {
-      const errorIcon = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      errorIcon.setAttribute('class', 'dag-node-status failed');
-      errorIcon.setAttribute('x', String(DAG_NODE_WIDTH - 28));
-      errorIcon.setAttribute('y', '16');
-      errorIcon.textContent = '⚠';
-      clip.appendChild(errorIcon);
-    }
-
-    g.appendChild(clip);
-
-    // Input port (left side)
-    const inputPort = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    inputPort.setAttribute('class', `dag-port dag-port-input ${dagIsPortConnected(node.id, 'input') ? 'connected' : ''}`);
-    inputPort.setAttribute('cx', '0');
-    inputPort.setAttribute('cy', String(DAG_NODE_HEIGHT / 2));
-    inputPort.setAttribute('r', String(DAG_PORT_RADIUS));
-    inputPort.setAttribute('data-node-id', node.id);
-    inputPort.setAttribute('data-port', 'input');
-    inputPort.setAttribute('data-port-type', 'input');
-    g.appendChild(inputPort);
-
-    // Output port(s) — ifElse gets two: "then" (top-right) and "else" (bottom-right)
-    if (node.type === 'ifElse') {
-      const thenPort = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      thenPort.setAttribute('class', `dag-port dag-port-output ${dagIsPortConnected(node.id, 'then') ? 'connected' : ''}`);
-      thenPort.setAttribute('cx', String(DAG_NODE_WIDTH));
-      thenPort.setAttribute('cy', '25');
-      thenPort.setAttribute('r', String(DAG_PORT_RADIUS));
-      thenPort.setAttribute('data-node-id', node.id);
-      thenPort.setAttribute('data-port', 'then');
-      thenPort.setAttribute('data-port-type', 'output');
-      g.appendChild(thenPort);
-
-      const thenLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      thenLabel.setAttribute('class', 'dag-port-label');
-      thenLabel.setAttribute('x', String(DAG_NODE_WIDTH + 12));
-      thenLabel.setAttribute('y', '29');
-      thenLabel.textContent = 'Yes';
-      g.appendChild(thenLabel);
-
-      const elsePort = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      elsePort.setAttribute('class', `dag-port dag-port-output ${dagIsPortConnected(node.id, 'else') ? 'connected' : ''}`);
-      elsePort.setAttribute('cx', String(DAG_NODE_WIDTH));
-      elsePort.setAttribute('cy', String(DAG_NODE_HEIGHT - 25));
-      elsePort.setAttribute('r', String(DAG_PORT_RADIUS));
-      elsePort.setAttribute('data-node-id', node.id);
-      elsePort.setAttribute('data-port', 'else');
-      elsePort.setAttribute('data-port-type', 'output');
-      g.appendChild(elsePort);
-
-      const elseLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      elseLabel.setAttribute('class', 'dag-port-label');
-      elseLabel.setAttribute('x', String(DAG_NODE_WIDTH + 12));
-      elseLabel.setAttribute('y', String(DAG_NODE_HEIGHT - 21));
-      elseLabel.textContent = 'No';
-      g.appendChild(elseLabel);
+    // What this node is configured to do
+    const summary = dagNodeSummary(node, act);
+    if (summary) {
+      clip.appendChild(svgEl('text', { class: 'dag-node-summary', x: 14, y: 46 }, dagTrunc(summary, 32)));
     } else {
-      const outputPort = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      outputPort.setAttribute('class', `dag-port dag-port-output ${dagIsPortConnected(node.id, 'output') ? 'connected' : ''}`);
-      outputPort.setAttribute('cx', String(DAG_NODE_WIDTH));
-      outputPort.setAttribute('cy', String(DAG_NODE_HEIGHT / 2));
-      outputPort.setAttribute('r', String(DAG_PORT_RADIUS));
-      outputPort.setAttribute('data-node-id', node.id);
-      outputPort.setAttribute('data-port', 'output');
-      outputPort.setAttribute('data-port-type', 'output');
-      g.appendChild(outputPort);
+      clip.appendChild(svgEl('text', { class: 'dag-node-summary dim', x: 14, y: 46 }, dagTrunc(act.displayName.replace(/^[^\w]+/, ''), 32)));
     }
 
-    // Stats preview (if completed) — inside clipped group
-    if (node.status === 'Completed' && Object.keys(node.stats || {}).length > 0) {
-      const statsText = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      statsText.setAttribute('class', 'dag-node-type');
-      statsText.setAttribute('x', '12');
-      statsText.setAttribute('y', '58');
-      const stats = Object.entries(node.stats).slice(0, 2).map(([k, v]) => {
-        const lbl = k === 'durationMs' ? 'time' : k.replace(/([A-Z])/g, ' $1').toLowerCase().trim();
-        const val = k === 'durationMs' ? `${v}ms` : String(v);
-        return `${lbl}: ${val}`;
-      }).join(' | ');
-      statsText.textContent = stats;
-      clip.appendChild(statsText);
+    // Live status line
+    const line = dagStatusLine(node);
+    if (line.text) {
+      clip.appendChild(svgEl('text', { class: `dag-node-statusline ${line.cls}`, x: 14, y: 67 }, line.text));
     }
 
-    // Error message (if failed) — inside clipped group
-    if (node.error) {
-      const errorText = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      errorText.setAttribute('class', 'dag-node-type');
-      errorText.setAttribute('x', '12');
-      errorText.setAttribute('y', '72');
-      errorText.setAttribute('fill', '#c75f8a');
-      errorText.textContent = node.error.substring(0, 25) + (node.error.length > 25 ? '…' : '');
-      clip.appendChild(errorText);
+    // Status dot + small badges (top-right)
+    clip.appendChild(svgEl('circle', {
+      class: `dag-node-status ${status}`, cx: DAG_NODE_WIDTH - 14, cy: 13, r: 4.5
+    }));
+    let badgeX = DAG_NODE_WIDTH - 34;
+    if (node.notes) {
+      const n = svgEl('text', { class: 'dag-node-badge', x: badgeX, y: 17 }, '📝');
+      n.appendChild(svgEl('title', null, node.notes));
+      clip.appendChild(n);
+      badgeX -= 16;
+    }
+    if (node.onError === 'continue') {
+      const b = svgEl('text', { class: 'dag-node-badge', x: badgeX, y: 17 }, '↷');
+      b.appendChild(svgEl('title', null, 'Continues the workflow if this activity fails'));
+      clip.appendChild(b);
     }
 
     // Data preview button (if completed with preview data)
     if (node.status === 'Completed' && node.preview) {
-      const previewBtn = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      previewBtn.setAttribute('class', 'dag-preview-btn');
-      previewBtn.setAttribute('x', String(DAG_NODE_WIDTH - 28));
-      previewBtn.setAttribute('y', '72');
-      previewBtn.setAttribute('font-size', '12');
-      previewBtn.setAttribute('fill', 'var(--vscode-focusBorder, #007fd4)');
-      previewBtn.setAttribute('cursor', 'pointer');
-      previewBtn.textContent = '👁';
-      previewBtn.title = 'Preview data';
+      const previewBtn = svgEl('text', { class: 'dag-preview-btn', x: DAG_NODE_WIDTH - 26, y: 70 }, '👁');
+      previewBtn.appendChild(svgEl('title', null, 'Preview data'));
+      previewBtn.addEventListener('mousedown', (e) => e.stopPropagation());
       previewBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         showDataPreview(node);
@@ -2866,39 +3625,68 @@
       clip.appendChild(previewBtn);
     }
 
-    // Add event listeners
+    g.appendChild(clip);
+
+    // Ports (outside the clip so they can overhang the card edge)
+    for (const p of dagGetPorts(node)) {
+      const px = p.dir === 'input' ? 0 : DAG_NODE_WIDTH;
+      const connected = dagIsPortConnected(node.id, p.port);
+      const tip = p.dir === 'input'
+        ? (p.port === 'input2' ? 'Right input (e.g. lookup dataset to join)' : 'Input — drop a connection here')
+        : (p.port === 'then' ? 'Yes: rows matching the condition'
+          : p.port === 'else' ? 'No: rows not matching the condition'
+          : node.type === 'ifElse' ? 'Merge: continue after both branches' : 'Output — drag to connect');
+
+      const grp = svgEl('g', { class: 'dag-port-group', 'data-node-id': node.id, 'data-port': p.port });
+      const dot = svgEl('circle', {
+        class: `dag-port dag-port-${p.dir}${connected ? ' connected' : ''} port-${p.port}`,
+        cx: px, cy: p.y, r: DAG_PORT_RADIUS,
+        'data-node-id': node.id, 'data-port': p.port, 'data-port-type': p.dir
+      });
+      const hit = svgEl('circle', {
+        class: 'dag-port-hit', cx: px, cy: p.y, r: DAG_PORT_HIT_RADIUS,
+        'data-node-id': node.id, 'data-port': p.port, 'data-port-type': p.dir
+      });
+      hit.appendChild(svgEl('title', null, tip));
+      hit.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        dagOnPortMouseDown(e, node.id, p.port);
+      });
+      grp.appendChild(dot);
+      if (p.label) {
+        grp.appendChild(svgEl('text', {
+          class: 'dag-port-label', x: p.dir === 'input' ? -12 : DAG_NODE_WIDTH + 12, y: p.y + 3,
+          'text-anchor': p.dir === 'input' ? 'end' : 'start'
+        }, p.label));
+      }
+      grp.appendChild(hit);
+      g.appendChild(grp);
+    }
+
     g.addEventListener('mousedown', (e) => dagOnNodeMouseDown(e, node.id));
     g.addEventListener('dblclick', (e) => dagOnNodeDoubleClick(e, node.id));
-
-    // Port event listeners
-    inputPort.addEventListener('mousedown', (e) => {
-      e.stopPropagation();
-      dagOnPortMouseDown(e, node.id, 'input');
-    });
-    if (node.type === 'ifElse') {
-      g.querySelectorAll('.dag-port[data-port-type="output"]').forEach((p) => {
-        p.addEventListener('mousedown', (e) => {
-          e.stopPropagation();
-          dagOnPortMouseDown(e, node.id, p.getAttribute('data-port'));
-        });
-      });
-    } else {
-      const op = g.querySelector('.dag-port-output');
-      if (op) {
-        op.addEventListener('mousedown', (e) => {
-          e.stopPropagation();
-          dagOnPortMouseDown(e, node.id, 'output');
-        });
-      }
-    }
 
     dagNodesEl.appendChild(g);
   }
 
-  /**
-   * Render a single edge.
-   * @param {Object} edge 
-   */
+  /** Run state of an edge, derived from its endpoints: '', 'active', 'done', 'failed', 'skipped'. */
+  function dagEdgeRunState(edge) {
+    const s = dagNodes.get(edge.source.nodeId);
+    const t = dagNodes.get(edge.target.nodeId);
+    if (!s || !t) return '';
+    if (t.status === 'Skipped') return 'skipped';
+    if (s.status === 'Failed') return 'failed';
+    if (s.status === 'Completed' && t.status === 'Running') return 'active';
+    if (s.status === 'Completed') return 'done';
+    return '';
+  }
+
+  function dagEdgeMarker(state) {
+    if (state === 'done') return 'url(#arrowhead-done)';
+    if (state === 'failed') return 'url(#arrowhead-failed)';
+    return 'url(#arrowhead)';
+  }
+
   /** Compute the bezier path string for an edge (used by render + drag). */
   function dagComputeEdgePath(edge) {
     const src = dagNodes.get(edge.source.nodeId);
@@ -2906,8 +3694,25 @@
     if (!src || !tgt) return '';
     const s = dagGetPortPosition(edge.source.nodeId, edge.source.port);
     const t = dagGetPortPosition(edge.target.nodeId, edge.target.port);
-    const dx = Math.abs(t.x - s.x) * 0.5;
+    const dx = Math.max(Math.abs(t.x - s.x) * 0.5, 50);
     return `M ${s.x} ${s.y} C ${s.x + dx} ${s.y}, ${t.x - dx} ${t.y}, ${t.x} ${t.y}`;
+  }
+
+  /** Update path, label and delete-button positions of an edge group in place. */
+  function dagUpdateEdgeGeometry(edge, grp) {
+    const d = dagComputeEdgePath(edge);
+    grp.querySelectorAll('path').forEach(p => p.setAttribute('d', d));
+    const s = dagGetPortPosition(edge.source.nodeId, edge.source.port);
+    const t = dagGetPortPosition(edge.target.nodeId, edge.target.port);
+    const mx = (s.x + t.x) / 2;
+    const my = (s.y + t.y) / 2;
+    const label = grp.querySelector('.dag-edge-label');
+    if (label) {
+      label.setAttribute('x', String(mx));
+      label.setAttribute('y', String(my - 10));
+    }
+    const del = grp.querySelector('.dag-edge-delete');
+    if (del) del.setAttribute('transform', `translate(${mx}, ${my})`);
   }
 
   function dagRenderEdge(edge) {
@@ -2915,38 +3720,51 @@
     const targetNode = dagNodes.get(edge.target.nodeId);
     if (!sourceNode || !targetNode) return;
 
-    const d = dagComputeEdgePath(edge);
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('class', `dag-edge ${dagSelectedEdge === edge.id ? 'selected' : ''}`);
-    path.setAttribute('d', d);
-    path.setAttribute('data-edge-id', edge.id);
-    path.setAttribute('marker-end', dagSelectedEdge === edge.id ? 'url(#arrowhead-selected)' : 'url(#arrowhead)');
-
-    path.addEventListener('click', (e) => {
-      e.stopPropagation();
-      dagSelectedEdge = edge.id;
-      dagRenderAll();
+    const selected = dagSelectedEdge === edge.id;
+    const state = dagEdgeRunState(edge);
+    const grp = svgEl('g', {
+      class: `dag-edge-group${selected ? ' selected' : ''}${state ? ' run-' + state : ''}`,
+      'data-edge-id': edge.id
     });
+    grp.dataset.marker = dagEdgeMarker(state);
 
-    dagEdgesEl.appendChild(path);
+    // Wide invisible path makes thin lines easy to hover and click
+    grp.appendChild(svgEl('path', { class: 'dag-edge-hit', fill: 'none' }));
+    grp.appendChild(svgEl('path', {
+      class: 'dag-edge', fill: 'none',
+      'marker-end': selected ? 'url(#arrowhead-selected)' : grp.dataset.marker
+    }));
 
     // Auto-label ifElse branch edges if no explicit label set
-    const edgeLabel = edge.label || (sourceNode.type === 'ifElse' && edge.source.port === 'then' ? 'Yes' : null)
+    const edgeLabel = edge.label
+      || (sourceNode.type === 'ifElse' && edge.source.port === 'then' ? 'Yes' : null)
       || (sourceNode.type === 'ifElse' && edge.source.port === 'else' ? 'No' : null);
     if (edgeLabel) {
-      const s = dagGetPortPosition(edge.source.nodeId, edge.source.port);
-      const t = dagGetPortPosition(edge.target.nodeId, edge.target.port);
-      const midX = (s.x + t.x) / 2;
-      const midY = (s.y + t.y) / 2 - 10;
-      const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-      label.setAttribute('x', String(midX));
-      label.setAttribute('y', String(midY));
-      label.setAttribute('text-anchor', 'middle');
-      label.setAttribute('fill', 'var(--vscode-descriptionForeground, #9a9a9a)');
-      label.setAttribute('font-size', '10');
-      label.textContent = edgeLabel;
-      dagEdgesEl.appendChild(label);
+      grp.appendChild(svgEl('text', { class: 'dag-edge-label', 'text-anchor': 'middle' }, edgeLabel));
     }
+
+    // Delete control (shown on hover / when selected)
+    const del = svgEl('g', { class: 'dag-edge-delete' });
+    del.appendChild(svgEl('title', null, 'Remove connection'));
+    del.appendChild(svgEl('circle', { r: 9 }));
+    del.appendChild(svgEl('text', { 'text-anchor': 'middle', y: 4 }, '×'));
+    del.addEventListener('mousedown', (e) => e.stopPropagation());
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      dagRemoveEdge(edge.id);
+    });
+    grp.appendChild(del);
+
+    grp.addEventListener('mousedown', (e) => e.stopPropagation());
+    grp.addEventListener('click', (e) => {
+      e.stopPropagation();
+      dagSelectedEdge = edge.id;
+      dagSelectedNodes.clear();
+      dagUpdateSelectionVisuals();
+    });
+
+    dagUpdateEdgeGeometry(edge, grp);
+    dagEdgesEl.appendChild(grp);
   }
 
   /**
@@ -2992,8 +3810,9 @@
       rect.setAttribute('y', String((node.position.y - minY) * scale));
       rect.setAttribute('width', String(DAG_NODE_WIDTH * scale));
       rect.setAttribute('height', String(DAG_NODE_HEIGHT * scale));
-      rect.setAttribute('fill', 'var(--vscode-focusBorder, #007fd4)');
-      rect.setAttribute('opacity', '0.6');
+      const nodeAct = activities.find(a => a.type === node.type);
+      rect.setAttribute('fill', nodeAct ? catMeta(nodeAct.category).color : 'var(--vscode-focusBorder, #007fd4)');
+      rect.setAttribute('opacity', '0.75');
       rect.setAttribute('rx', '2');
       dagMinimapContentEl.appendChild(rect);
     }
@@ -3067,24 +3886,67 @@
     }
   }
 
+  /**
+   * Find the port a connection drag would land on for the cursor position:
+   * the nearest compatible port within the snap distance, or — when the cursor
+   * is over a node card — that node's nearest compatible port.
+   * Returns { nodeId, port, verdict } or null.
+   */
+  function dagFindDropTarget(canvasPos) {
+    const from = dagConnectingFrom;
+    if (!from) return null;
+    const fromIsOutput = !dagPortIsInput(from.port);
+    let best = null;
+    for (const node of dagNodes.values()) {
+      if (node.id === from.nodeId) continue;
+      const overBody = canvasPos.x >= node.position.x && canvasPos.x <= node.position.x + DAG_NODE_WIDTH &&
+        canvasPos.y >= node.position.y && canvasPos.y <= node.position.y + DAG_NODE_HEIGHT;
+      for (const p of dagGetPorts(node)) {
+        if ((p.dir === 'input') !== fromIsOutput) continue; // need the opposite kind of port
+        const pos = dagGetPortPosition(node.id, p.port);
+        const dist = Math.hypot(pos.x - canvasPos.x, pos.y - canvasPos.y);
+        if (dist > DAG_SNAP_DISTANCE && !overBody) continue;
+        if (!best || dist < best.score) best = { nodeId: node.id, port: p.port, score: dist };
+      }
+    }
+    if (!best) return null;
+    best.verdict = fromIsOutput
+      ? dagCanConnect(from.nodeId, from.port, best.nodeId, best.port)
+      : dagCanConnect(best.nodeId, best.port, from.nodeId, from.port);
+    return best;
+  }
+
+  /** Highlight (or clear) the port/node a connection drag would land on. */
+  function dagHighlightDropTarget(target) {
+    dagNodesEl.querySelectorAll('.drop-target, .drop-invalid').forEach(el => el.classList.remove('drop-target', 'drop-invalid'));
+    if (!target) return;
+    const cls = target.verdict.ok ? 'drop-target' : 'drop-invalid';
+    const g = dagNodesEl.querySelector(`g.dag-node[data-node-id="${CSS.escape(target.nodeId)}"]`);
+    if (g) g.classList.add(cls);
+    const dot = dagNodesEl.querySelector(`.dag-port[data-node-id="${CSS.escape(target.nodeId)}"][data-port="${target.port}"]`);
+    if (dot) dot.classList.add(cls);
+  }
+
   /** rAF callback — updates the temp connection path once per frame. */
   function dagFlushConnectionDrag() {
     dagConnectRafId = 0;
     const pos = dagConnectPendingPos;
     if (!pos || !dagConnectingFrom) return;
     const canvasPos = dagScreenToCanvasFast(pos.x, pos.y);
-    const isOutput = dagConnectingFrom.port !== 'input';
-    const s = isOutput
-      ? dagGetPortPosition(dagConnectingFrom.nodeId, dagConnectingFrom.port)
+    const target = dagFindDropTarget(canvasPos);
+    dagHighlightDropTarget(target);
+
+    // Snap the line end onto the candidate port so the user sees where it will land
+    const end = target && target.verdict.ok
+      ? dagGetPortPosition(target.nodeId, target.port)
       : canvasPos;
-    const t = isOutput
-      ? canvasPos
-      : dagGetPortPosition(dagConnectingFrom.nodeId, dagConnectingFrom.port);
-    const dx = Math.abs(t.x - s.x) * 0.5;
-    const d = isOutput
-      ? `M ${s.x} ${s.y} C ${s.x + dx} ${s.y}, ${t.x - dx} ${t.y}, ${t.x} ${t.y}`
-      : `M ${s.x} ${s.y} C ${s.x + dx} ${s.y}, ${t.x - dx} ${t.y}, ${t.x} ${t.y}`;
-    dagTempConnectionEl.setAttribute('d', d);
+    const isOutput = !dagPortIsInput(dagConnectingFrom.port);
+    const anchor = dagGetPortPosition(dagConnectingFrom.nodeId, dagConnectingFrom.port);
+    const s = isOutput ? anchor : end;
+    const t = isOutput ? end : anchor;
+    const dx = Math.max(Math.abs(t.x - s.x) * 0.5, 50);
+    dagTempConnectionEl.setAttribute('d', `M ${s.x} ${s.y} C ${s.x + dx} ${s.y}, ${t.x - dx} ${t.y}, ${t.x} ${t.y}`);
+    dagTempConnectionEl.classList.toggle('invalid', !!target && !target.verdict.ok);
     if (dagConnectingFrom) {
       dagConnectRafId = requestAnimationFrame(dagFlushConnectionDrag);
     }
@@ -3100,11 +3962,11 @@
     // Move the SVG <g> directly
     const g = dagNodesEl.querySelector(`g[data-node-id="${CSS.escape(nodeId)}"]`);
     if (g) g.setAttribute('transform', `translate(${node.position.x}, ${node.position.y})`);
-    // Rebuild connected edges in-place
+    // Re-route connected edges in-place
     for (const [, edge] of dagEdges) {
       if (edge.source.nodeId === nodeId || edge.target.nodeId === nodeId) {
-        const path = dagEdgesEl.querySelector(`path[data-edge-id="${CSS.escape(edge.id)}"]`);
-        if (path) path.setAttribute('d', dagComputeEdgePath(edge));
+        const grp = dagEdgesEl.querySelector(`g[data-edge-id="${CSS.escape(edge.id)}"]`);
+        if (grp) dagUpdateEdgeGeometry(edge, grp);
       }
     }
     dagUpdateMinimap();
@@ -3130,25 +3992,21 @@
       if (dagConnectRafId) { cancelAnimationFrame(dagConnectRafId); dagConnectRafId = 0; }
       dagConnectPendingPos = null;
       dagCachedCanvasRect = null;
-      // Check if we dropped on a port
-      const target = e.target;
-      if (target.classList && target.classList.contains('dag-port')) {
-        const targetNodeId = target.getAttribute('data-node-id');
-        const targetPort = target.getAttribute('data-port');
-        const targetType = target.getAttribute('data-port-type');
-
-        // Connect output to input (handles 'output', 'then', 'else' port types)
-        const fromPort = dagConnectingFrom.port;
-        const fromIsOutput = fromPort !== 'input';
-        if (fromIsOutput && targetType === 'input') {
-          dagAddEdge(dagConnectingFrom.nodeId, fromPort, targetNodeId, targetPort);
-        } else if (!fromIsOutput && targetType === 'output') {
-          dagAddEdge(targetNodeId, targetPort, dagConnectingFrom.nodeId, fromPort);
+      // Land on the nearest compatible port (snap), or the node under the cursor
+      const target = dagFindDropTarget(dagScreenToCanvas(e.clientX, e.clientY));
+      const from = dagConnectingFrom;
+      dagConnectingFrom = null;
+      dagHighlightDropTarget(null);
+      dagTempConnectionEl.setAttribute('d', '');
+      dagTempConnectionEl.classList.remove('invalid');
+      dagTempConnectionEl.style.display = 'none';
+      if (target) {
+        if (!dagPortIsInput(from.port)) {
+          dagAddEdge(from.nodeId, from.port, target.nodeId, target.port);
+        } else {
+          dagAddEdge(target.nodeId, target.port, from.nodeId, from.port);
         }
       }
-      dagConnectingFrom = null;
-      dagTempConnectionEl.setAttribute('d', '');
-      dagTempConnectionEl.style.display = 'none';
       dagRenderAll();
     }
 
@@ -3223,12 +4081,11 @@
       g.classList.toggle('selected', dagSelectedNodes.has(nid));
     });
     // Update edge selection classes
-    const edgePaths = dagEdgesEl.querySelectorAll('.dag-edge');
-    edgePaths.forEach(p => {
-      const eid = p.getAttribute('data-edge-id');
-      const isSel = dagSelectedEdge === eid;
-      p.classList.toggle('selected', isSel);
-      p.setAttribute('marker-end', isSel ? 'url(#arrowhead-selected)' : 'url(#arrowhead)');
+    dagEdgesEl.querySelectorAll('.dag-edge-group').forEach(grp => {
+      const isSel = dagSelectedEdge === grp.getAttribute('data-edge-id');
+      grp.classList.toggle('selected', isSel);
+      const vis = grp.querySelector('.dag-edge');
+      if (vis) vis.setAttribute('marker-end', isSel ? 'url(#arrowhead-selected)' : (grp.dataset.marker || 'url(#arrowhead)'));
     });
   }
 
@@ -3303,6 +4160,30 @@
     notesField.appendChild(notesLabel);
     notesField.appendChild(notesArea);
     configPanelBody.appendChild(notesField);
+
+    // ── On error (stop the workflow, or carry on with the input data) ──
+    const onErrorField = document.createElement('div');
+    onErrorField.className = 'config-field';
+    const onErrorLabel = document.createElement('label');
+    onErrorLabel.className = 'config-label';
+    onErrorLabel.textContent = 'If this step fails';
+    const onErrorSelect = document.createElement('select');
+    onErrorSelect.className = 'config-input';
+    [['stop', 'Stop the workflow'], ['continue', 'Continue with the input data']].forEach(([value, text]) => {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = text;
+      onErrorSelect.appendChild(opt);
+    });
+    onErrorSelect.value = node.onError === 'continue' ? 'continue' : 'stop';
+    onErrorSelect.title = 'When continuing, the error message is available as {{lastError}} and the failing step as {{lastErrorActivity}}.';
+    onErrorSelect.addEventListener('change', () => {
+      node.onError = onErrorSelect.value;
+      dagRenderAll();
+    });
+    onErrorField.appendChild(onErrorLabel);
+    onErrorField.appendChild(onErrorSelect);
+    configPanelBody.appendChild(onErrorField);
 
     // ── Separator ──
     const sep = document.createElement('div');
@@ -3386,27 +4267,30 @@
       tableHtml += '<tr>';
       for (const col of columns) {
         const val = row[col];
-        const display = val === null || val === undefined ? '<span class="null-value">null</span>' : esc(String(val));
-        tableHtml += '<td>' + display + '</td>';
+        const isNull = val === null || val === undefined;
+        const display = isNull ? '<span class="null-value">null</span>' : esc(String(val));
+        tableHtml += '<td' + (isNull ? '' : ' title="' + esc(String(val)) + '"') + '>' + display + '</td>';
       }
       tableHtml += '</tr>';
     }
     tableHtml += '</tbody></table>';
 
-    if (rowCount > rows.length) {
-      tableHtml += '<div class="data-preview-more">Showing ' + rows.length + ' of ' + rowCount + ' rows</div>';
-    }
+    const moreHtml = preview.sampleLimit
+      ? '<div class="data-preview-more">Showing ' + rows.length + ' sampled rows; each workflow step is capped at ' + esc(String(preview.sampleLimit)) + ' rows for this preview.</div>'
+      : rowCount > rows.length
+        ? '<div class="data-preview-more">Showing ' + rows.length + ' of ' + rowCount + ' rows</div>'
+        : '';
 
     const act = activities.find(a => a.type === node.type);
     const title = node.displayName || (act ? act.displayName : node.type);
 
     overlay.innerHTML =
-      '<div class="params-modal" style="width:min(90vw,800px);max-height:80vh;display:flex;flex-direction:column;">' +
+      '<div class="params-modal data-preview-modal">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--vscode-panel-border);">' +
           '<div style="font-weight:600;">Data Preview: ' + esc(title) + '</div>' +
           '<button type="button" class="btn-icon" data-action="close" style="font-size:14px;" aria-label="Close">✕</button>' +
         '</div>' +
-        '<div class="data-preview-container" style="flex:1;overflow:auto;padding:0 16px;">' + tableHtml + '</div>' +
+        '<div class="data-preview-container">' + tableHtml + '</div>' + moreHtml +
         '<div class="params-modal-footer">' +
           '<button type="button" class="btn-primary" data-action="close">Close</button>' +
         '</div>' +

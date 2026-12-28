@@ -649,15 +649,16 @@ transformationActivities.push({
 transformationActivities.push({
     type: 'joinDatasets',
     displayName: '🔗 Join Datasets',
-    description: 'Joins the current dataset with a second dataset loaded from a CSV or JSON file, matching rows on a key column (like a lookup/VLOOKUP merge).',
+    description: 'Joins the current dataset with a second dataset, matching rows on a key column (like a lookup/VLOOKUP merge). The second dataset comes from another activity connected to the "input2" (right) port, or from a CSV/JSON file.',
     category: 'Transformation',
+    secondInput: true,
     configRequirements: [
         {
             name: 'rightFilePath',
             label: 'Right Dataset File',
             type: 'file',
-            required: true,
-            description: 'Absolute or workspace-relative path to the CSV or JSON file to join against'
+            required: false,
+            description: 'Absolute or workspace-relative path to the CSV or JSON file to join against. Leave empty when another activity is connected to the right (input2) port.'
         },
         {
             name: 'rightSourceType',
@@ -706,7 +707,7 @@ transformationActivities.push({
             description: 'Prefix applied to right-dataset columns whose name collides with a left-dataset column (default: "right_")'
         }
     ],
-    async execute(config, context, inputDataset) {
+    async execute(config, context, inputDataset, engineOptions) {
         if (!inputDataset) {
             throw new Error('JoinDatasets activity: Input dataset is required');
         }
@@ -720,18 +721,28 @@ transformationActivities.push({
         } = config;
         const rightKey = config.rightKey || leftKey;
 
-        validateConfig({ rightFilePath, leftKey }, ['rightFilePath', 'leftKey'], 'JoinDatasets');
+        validateConfig({ leftKey }, ['leftKey'], 'JoinDatasets');
 
-        // Load the right-side dataset from disk
-        const resolvedRightPath = context.resolvePath ? context.resolvePath(rightFilePath) : rightFilePath;
+        // Right side: a connected activity (input2 port) wins over the file option
+        const connectedRight = engineOptions && engineOptions.inputsByPort && engineOptions.inputsByPort.input2
+            ? engineOptions.inputsByPort.input2[0]
+            : null;
+        if (!connectedRight) {
+            validateConfig({ rightFilePath }, ['rightFilePath'], 'JoinDatasets (connect an activity to the right input, or set a file)');
+        }
+
         let rightDataset;
-        if (rightSourceType === 'json') {
+        if (connectedRight) {
+            rightDataset = connectedRight;
+        } else if (rightSourceType === 'json') {
+            const resolvedRightPath = context.resolvePath ? context.resolvePath(rightFilePath) : rightFilePath;
             const raw = await fs.promises.readFile(resolvedRightPath, 'utf8');
             const parsed = JSON.parse(raw);
             const rightRows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.data) ? parsed.data : []);
             const rightColumns = rightRows.length > 0 ? Object.keys(rightRows[0]) : [];
             rightDataset = new Dataset(rightRows, rightColumns);
         } else {
+            const resolvedRightPath = context.resolvePath ? context.resolvePath(rightFilePath) : rightFilePath;
             const raw = await fs.promises.readFile(resolvedRightPath, 'utf8');
             rightDataset = csvParser.parse(raw);
         }
