@@ -35,6 +35,29 @@ scheduler-config.json
 *.log
 coverage/**
 
+# Unused files from runtime dependencies (keep executable JS and licenses)
+node_modules/**/test/**
+node_modules/**/tests/**
+node_modules/**/benchmark/**
+node_modules/**/benchmarks/**
+node_modules/**/examples/**
+node_modules/**/docs/**
+node_modules/**/*.d.ts
+node_modules/**/*.map
+node_modules/**/README*
+node_modules/**/CHANGELOG*
+node_modules/**/HISTORY*
+node_modules/**/MIGRATION_GUIDE*
+node_modules/**/tsconfig*.json
+node_modules/**/.eslintrc*
+node_modules/mongodb/src/**
+node_modules/mongodb/etc/**
+node_modules/xlsx/xlsx.mjs
+node_modules/xlsx/xlsxworker.js
+node_modules/xlsx/bin/**
+node_modules/xlsx/dist/**
+!node_modules/xlsx/dist/cpexcel.js
+
 # Packaging artifacts
 *.vsix
 

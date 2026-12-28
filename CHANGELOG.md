@@ -5,7 +5,11 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
 ### Added
+- **Workflow preflight and quality gates**: check workflows before running, preview safe upstream paths, and fail `validateData` runs when invalid rows exceed a configurable threshold.
+- **Workflow step execution and reuse**: run through a selected top-level or nested branch/loop activity; use starter templates, typed run-time parameters, and workspace-local saved parameter sets.
 - **Data preview improvements**: workflow node data-preview dialogs support wide tables, horizontal and vertical scrolling, sticky headers, ellipsis tooltips, null markers, and a clear row-count summary.
 - **Workflow Builder connectors**: ports have larger hit areas and snap to the nearest compatible port (or the node under the cursor); invalid drops (cycles, wrong direction) are previewed in red; a single-input target replaces its existing connection; edges are easy to click, show a delete (×) button on hover, and are colored by run state (done / running / failed / skipped). `ifElse` gains a **Merge** output so a flow can continue after both branches, and `joinDatasets` gains a right-hand `input2` port fed by another activity. Node positions are now saved with the workflow (`layout`).
 - **Engine graph rules**: `validateWorkflow` rejects unknown edge endpoints, self-loops, cycles and over-connected inputs with clear messages; fan-in is supported where an activity declares it (`maxInputs`, `secondInput`). With `stopOnError: false`, downstream activities of a failed one are now **Skipped**. New per-activity `onError: "continue"` (exposes `{{lastError}}`), and the activity timeout timer is now cleared.
@@ -131,9 +135,3 @@ ot writable\ when the output folder does not exist yet.
 
 
 ---
-
-How to release
-1. Move changes from `Unreleased` to a new version heading (e.g., `## [0.0.2] - 2026-08-15`).
-2. Update `package.json` version.
-3. Tag the release: `git tag -a v0.0.2 -m "Release v0.0.2"` and push tags.
-4. Update this CHANGELOG.md with details of the release.
