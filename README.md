@@ -105,6 +105,11 @@ VizFlow brings **data exploration** and **lightweight analytics** directly into 
 3. Press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS)
 4. Run any `VizFlow:` command, for example: `VizFlow: Dataset Summary Dashboard`
 
+## 🎬 Demo Videos
+
+- [Watch the latest short demo](https://res.cloudinary.com/drariarqq/video/upload/v1798477496/Short-Demo-Linkedin-v2_bxhena.mp4)
+- [Watch the original short demo](https://res.cloudinary.com/drariarqq/video/upload/v1798477495/Short-Demo-Linkedin_ha3lcb.mp4)
+
 ## 🌐 Community Website
 
 Feature tours, install instructions and guides live at **[esaditya1729.github.io/VizFlow](https://esaditya1729.github.io/VizFlow/)**.
