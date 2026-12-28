@@ -3,6 +3,7 @@ node_modules
 *.vsix
 .env
 RELEASE_2_PLAN.md
+release-archive/
 
 # Website build output
 website/dist/
