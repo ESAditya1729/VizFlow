@@ -107,8 +107,14 @@ VizFlow brings **data exploration** and **lightweight analytics** directly into 
 
 ## 🎬 Demo Videos
 
-- [Watch the latest short demo](https://res.cloudinary.com/drariarqq/video/upload/v1798477496/Short-Demo-Linkedin-v2_bxhena.mp4)
-- [Watch the original short demo](https://res.cloudinary.com/drariarqq/video/upload/v1798477495/Short-Demo-Linkedin_ha3lcb.mp4)
+Click a preview to play the video.
+
+[![Latest VizFlow demo](https://res.cloudinary.com/drariarqq/video/upload/so_0,w_720,q_auto,f_jpg/v1798477496/Short-Demo-Linkedin-v2_bxhena.jpg)](https://res.cloudinary.com/drariarqq/video/upload/v1798477496/Short-Demo-Linkedin-v2_bxhena.mp4)
+
+[![Original VizFlow demo](https://res.cloudinary.com/drariarqq/video/upload/so_0,w_720,q_auto,f_jpg/v1798477495/Short-Demo-Linkedin_ha3lcb.jpg)](https://res.cloudinary.com/drariarqq/video/upload/v1798477495/Short-Demo-Linkedin_ha3lcb.mp4)
+
+1. [Latest short demo](https://res.cloudinary.com/drariarqq/video/upload/v1798477496/Short-Demo-Linkedin-v2_bxhena.mp4)
+2. [Original short demo](https://res.cloudinary.com/drariarqq/video/upload/v1798477495/Short-Demo-Linkedin_ha3lcb.mp4)
 
 ## 🌐 Community Website
 
