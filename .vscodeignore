@@ -7,7 +7,7 @@ test/**
 utils/**
 scripts/**
 docs/**
-
+Mend-Vulnerabilities-Remidi/**
 # Standalone marketing website (not used by the extension)
 website/**
 

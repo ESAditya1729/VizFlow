@@ -4,6 +4,7 @@ node_modules
 .env
 RELEASE_2_PLAN.md
 release-archive/
+Mend-Vulnerabilities-Remidi/
 
 # Website build output
 website/dist/
